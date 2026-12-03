@@ -42,7 +42,7 @@ defmodule Conductor.MixProject do
   defp deps do
     [
       {:dotenvy, "~> 1.1", only: :dev},
-      {:ash, "~> 3.38"},
+      {:ash, "~> 3.39"},
       {:ash_postgres, "~> 2.16"},
       {:ash_phoenix, "~> 2.3"},
       {:ash_state_machine, "~> 0.3.1"},
@@ -50,7 +50,7 @@ defmodule Conductor.MixProject do
       {:sourceror, "~> 1.8", only: [:dev, :test]},
       {:phoenix, "~> 1.8.17"},
       {:phoenix_ecto, "~> 4.5"},
-      {:ecto_sql, "~> 3.13"},
+      {:ecto_sql, "~> 3.15"},
       {:postgrex, ">= 0.0.0"},
       {:phoenix_html, "~> 4.1"},
       {:phoenix_live_reload, "~> 1.2", only: :dev},
@@ -68,7 +68,7 @@ defmodule Conductor.MixProject do
       {:erlexec, "~> 2.6"},
       {:bandit, "~> 1.5"},
       {:req, "~> 0.7"},
-      {:mdex, "~> 0.14.9"},
+      {:mdex, "~> 0.15.0"},
       {:makeup, "~> 1.2"},
       {:makeup_elixir, "~> 1.0"},
       {:makeup_html, "~> 1.0"},
