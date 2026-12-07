@@ -136,8 +136,22 @@ defmodule Conductor.OpenCode.Server do
     File.write!(config_path(), JSON.encode!(config_document(runs)))
   end
 
+  # opencode serve does not stop when its stdin closes, so it would outlive a Phoenix that stopped, or was killed,
+  # and keep the port. This wrapper runs it and stops it when the port's stdin closes (whatever ended the VM) or
+  # the wrapper is signalled, and exits with opencode's status. The watcher must not hold the port's output open, or
+  # the port would not see opencode exit.
+  @supervise """
+  exec 3<&0
+  "$@" </dev/null &
+  pid=$!
+  trap 'kill $pid 2>/dev/null' TERM INT
+  (while read -r _ <&3; do :; done; kill $pid 2>/dev/null) >/dev/null 2>&1 &
+  wait $pid
+  """
+
   @impl true
   def init(_opts) do
+    Process.flag(:trap_exit, true)
     config = config()
     write(%{})
 
@@ -157,13 +171,15 @@ defmodule Conductor.OpenCode.Server do
       {"OPENCODE_DISABLE_AUTOUPDATE", "1"}
     ]
 
+    args = ["serve", "--hostname", host, "--port", Integer.to_string(port), "--print-logs"]
+
     port =
-      Port.open({:spawn_executable, path}, [
+      Port.open({:spawn_executable, System.find_executable("sh")}, [
         :binary,
         :exit_status,
         :stderr_to_stdout,
         {:line, 65_536},
-        args: ["serve", "--hostname", host, "--port", Integer.to_string(port), "--print-logs"],
+        args: ["-c", @supervise, "opencode", path | args],
         env: for({k, v} <- env, do: {to_charlist(k), to_charlist(v)}),
         cd: data_dir()
       ])
@@ -213,7 +229,7 @@ defmodule Conductor.OpenCode.Server do
 
   @impl true
   def terminate(_reason, %{port: port}) do
-    # opencode serve does not stop when its stdin closes; signal the OS process.
+    # The wrapper stops opencode on this signal, as it does when the port closes.
     with {:os_pid, pid} <- Port.info(port, :os_pid),
          do: System.cmd("kill", [Integer.to_string(pid)])
 

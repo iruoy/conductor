@@ -919,9 +919,10 @@ defmodule Conductor.OpenCode.Runner do
     end
   end
 
+  # Ends with the reason the stream ended (the runner logs it and reconnects), not with a crash report.
   defp stream_events(runner) do
     Client.event_request()
-    |> Req.get!(
+    |> Req.get(
       into: fn {:data, data}, {req, resp} ->
         buffer = Req.Response.get_private(resp, :sse_buffer, "") <> data
         {events, rest} = split_events(buffer)
@@ -929,8 +930,10 @@ defmodule Conductor.OpenCode.Runner do
         {:cont, {req, Req.Response.put_private(resp, :sse_buffer, rest)}}
       end
     )
-
-    exit(:stream_closed)
+    |> case do
+      {:error, exception} -> exit({:shutdown, Exception.message(exception)})
+      {:ok, %{status: status}} -> exit({:shutdown, "closed (HTTP #{status})"})
+    end
   end
 
   @doc false
