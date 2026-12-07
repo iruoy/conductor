@@ -227,8 +227,9 @@ defmodule Conductor.Runs.Run do
     attribute :error, :string, public?: true, constraints: [trim?: false]
     attribute :pr_url, :string, public?: true, constraints: [trim?: false]
 
-    # The model choices the runner got in `start_run`, by role (`head`, `low`, `medium`, `high`), each
-    # `%{"provider" => _, "modelId" => _, "reasoning" => _}`; set when the run is provisioned.
+    # The models the runner got in `start_run`, by role (`head`, `low`, `medium`, `high`), each an opencode model
+    # reference `%{"providerID" => _, "id" => _}` with `"variant"` when one was chosen; set when the run is
+    # provisioned. A run from the pi runner kept `%{"provider" => _, "modelId" => _, "reasoning" => _}`.
     attribute :models, :map, public?: true
     attribute :classifications, :map, public?: true
     create_timestamp :inserted_at, type: :utc_datetime

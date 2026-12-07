@@ -131,9 +131,13 @@ defmodule Conductor.OpenCode.Server do
   def data_dir, do: Path.expand(Keyword.get(config(), :data_dir, "data/opencode"))
   defp config_path, do: Path.join([data_dir(), "xdg", "opencode", "opencode.jsonc"])
 
+  # The config holds the MCP token: only the user Conductor runs as may read it.
   defp write(runs) do
-    File.mkdir_p!(Path.dirname(config_path()))
-    File.write!(config_path(), JSON.encode!(config_document(runs)))
+    path = config_path()
+    File.mkdir_p!(Path.dirname(path))
+    unless File.exists?(path), do: File.touch!(path)
+    File.chmod!(path, 0o600)
+    File.write!(path, JSON.encode!(config_document(runs)))
   end
 
   # opencode serve does not stop when its stdin closes, so it would outlive a Phoenix that stopped, or was killed,
