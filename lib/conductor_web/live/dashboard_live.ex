@@ -554,8 +554,10 @@ defmodule ConductorWeb.DashboardLive do
   end
 
   # What the agent said and which tools it called, from its messages as they come. An assistant message is
-  # re-sent as its tool calls progress, so each message is logged once, when it is finished.
-  defp log_entries(socket, role, %{"messages" => messages}) when is_list(messages) do
+  # re-sent as its tool calls progress, so each message is logged once, when it is finished. A snapshot is a
+  # conversation's history, sent again when the runner restarts: it is not news.
+  defp log_entries(socket, role, %{"type" => "update", "messages" => messages})
+       when is_list(messages) do
     for %{"type" => "assistant", "id" => id} = message <- messages,
         message["finish"] not in [nil, "unknown"],
         not MapSet.member?(socket.assigns.logged, id),
@@ -570,7 +572,7 @@ defmodule ConductorWeb.DashboardLive do
 
         socket =
           socket
-          |> assign(logged: MapSet.put(socket.assigns.logged, id))
+          |> assign(logged: remember_logged(socket.assigns.logged, id))
           |> then(&if(text == "", do: &1, else: log(&1, role, clip(text, 400), "")))
 
         for %{"type" => "tool", "name" => name} = call <- parts, reduce: socket do
@@ -589,6 +591,15 @@ defmodule ConductorWeb.DashboardLive do
 
   defp log_entries(socket, _role, _event), do: socket
 
+  # The ids of the messages logged, for as long as one may still be sent again; a page that stays open for weeks
+  # starts over instead of keeping every id it ever saw.
+  @logged_max 5_000
+
+  defp remember_logged(logged, id) do
+    logged = if MapSet.size(logged) >= @logged_max, do: MapSet.new(), else: logged
+    MapSet.put(logged, id)
+  end
+
   defp clip(text, max), do: String.slice(text, 0, max)
 
   defp call_summary(%{"command" => command}) when is_binary(command), do: command
@@ -598,8 +609,9 @@ defmodule ConductorWeb.DashboardLive do
   defp call_summary(input) when is_map(input) and input != %{}, do: JSON.encode!(input)
   defp call_summary(_input), do: ""
 
-  # A retry is logged once, when its message first shows it.
-  defp log_retry(socket, conversation, role, %{"messages" => messages}) when is_list(messages) do
+  # A retry is logged once, when its message first shows it (in an update: a snapshot is history).
+  defp log_retry(socket, conversation, role, %{"type" => "update", "messages" => messages})
+       when is_list(messages) do
     for %{"type" => "assistant", "retry" => %{"at" => at} = retry} <- messages, reduce: socket do
       socket ->
         if socket.assigns.retries[conversation] == at do
