@@ -1,7 +1,13 @@
 defmodule Conductor.Runs.Event do
   @moduledoc """
-  A persisted transcript item of one conversation of a run: a finished message (`entry` = `e:<entry id>`) or a
-  started tool call (`t:<call id>`). Upserted, so replays after a runner restart are harmless.
+  A persisted transcript item of one conversation of a run.
+
+  A conversation is an opencode session (`conversation` = its session id; the head and each subagent have one) or
+  `"conductor"` for Conductor's own notes. Agent items are opencode messages as the server returns them (`entry` =
+  message id, `kind` = message type such as `user`, `assistant` or `idle`, `position` = creation time in ms), with
+  a tool call's result inside its call. Conductor adds its own `conductor.note` items.
+  Upserted, so a message that changes (an answer streaming, a call finishing) and replays after a restart are
+  harmless.
   """
   use Ash.Resource,
     domain: Conductor.Runs,
@@ -30,7 +36,11 @@ defmodule Conductor.Runs.Event do
 
   attributes do
     integer_primary_key :id
-    attribute :conversation, :integer, allow_nil?: false, public?: true
+
+    attribute :conversation, :string,
+      allow_nil?: false,
+      public?: true,
+      constraints: [trim?: false, allow_empty?: false]
 
     attribute :role, :string,
       allow_nil?: false,

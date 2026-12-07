@@ -37,16 +37,21 @@ config :phoenix_live_view,
 config :phoenix,
   sort_verified_routes_query_params: true
 
-# Tests start the runner (a fake one), Coordinator and Poller themselves.
+# Tests start the runner, Coordinator and Poller themselves.
 config :conductor, :start_workers, false
-
-config :conductor, Conductor.Runner,
-  executable: "elixir",
-  args: [Path.expand("../test/support/fake_runner.exs", __DIR__)],
-  cd: Path.expand("..", __DIR__)
 
 config :conductor, Conductor.Poller, interval: nil
 
 config :conductor, Conductor.GitHub,
   token: "gh-token",
   req_options: [plug: {Req.Test, Conductor.GitHub}, retry: false]
+
+# No opencode server: the runner's HTTP calls go to `Conductor.FakeOpenCode` (test/support), which also sends it the
+# events a server would stream.
+config :conductor, Conductor.OpenCode,
+  server: false,
+  password: "test-password",
+  mcp_token: "test-mcp-token",
+  data_dir: Path.join(System.tmp_dir!(), "conductor-test-opencode"),
+  events: false,
+  req_options: [plug: {Req.Test, Conductor.OpenCode}]

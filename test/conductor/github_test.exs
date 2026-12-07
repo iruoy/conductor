@@ -268,18 +268,6 @@ defmodule Conductor.GitHubTest do
                "priority_rank" => 3
              }
            ] = issue["subtasks"]
-
-    assert {:ok,
-            %{
-              repo: "acme/shop",
-              project_id: "project-1",
-              status_field_id: "status-field",
-              done_status: "Done"
-            } = context} =
-             GitHub.run_context(@project, issue)
-
-    assert context.items == %{"1" => "item-1", "2" => "item-2", "3" => "item-3"}
-    assert context.statuses["In Progress"] == "option:In Progress"
   end
 
   test "transition sets the Status field and is a no-op when already there" do

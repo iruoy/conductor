@@ -26,6 +26,7 @@ defmodule ConductorWeb.DashboardLive do
        selected: nil,
        log_seq: 0,
        retries: %{},
+       logged: MapSet.new(),
        now: DateTime.utc_now()
      )
      |> assign(interval: interval, last_poll: last_poll)
@@ -469,7 +470,7 @@ defmodule ConductorWeb.DashboardLive do
         {:noreply, put_flash(socket, :info, "Queued #{run.id}")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Cannot retry: #{inspect(reason)}")}
+        {:noreply, put_flash(socket, :error, "Cannot retry: #{Reason.text(reason)}")}
     end
   end
 
@@ -479,7 +480,7 @@ defmodule ConductorWeb.DashboardLive do
         {:noreply, put_flash(socket, :info, "Aborting #{id}")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Cannot abort: #{inspect(reason)}")}
+        {:noreply, put_flash(socket, :error, "Cannot abort: #{Reason.text(reason)}")}
     end
   end
 
@@ -552,21 +553,35 @@ defmodule ConductorWeb.DashboardLive do
     {:noreply, log(socket, "human?", question.text, "text-warning")}
   end
 
-  # What the agent said and which tools it called, from its answers as they come.
-  defp log_entries(socket, role, %{"type" => "update", "entries" => entries}) do
-    for %{"kind" => "pi.assistant"} = entry <- entries, reduce: socket do
-      socket ->
-        text = message_text(entry) |> String.trim()
-        socket = if text == "", do: socket, else: log(socket, role, truncate(text, 400), "")
+  # A question the agent will not get an answer to (it asks again); the log keeps what was asked.
+  def handle_info({:question_withdrawn, _question}, socket), do: {:noreply, socket}
 
-        for %{"name" => name} = call <- message_calls(entry), reduce: socket do
+  # What the agent said and which tools it called, from its messages as they come. An assistant message is
+  # re-sent as its tool calls progress, so each message is logged once, when it is finished. A snapshot is a
+  # conversation's history, sent again when the runner restarts: it is not news.
+  defp log_entries(socket, role, %{"type" => "update", "messages" => messages})
+       when is_list(messages) do
+    for %{"type" => "assistant", "id" => id} = message <- messages,
+        message["finish"] not in [nil, "unknown"],
+        not MapSet.member?(socket.assigns.logged, id),
+        reduce: socket do
+      socket ->
+        parts = message["content"] || []
+        text = parts |> Conductor.OpenCode.Feed.text() |> String.trim()
+
+        socket =
+          socket
+          |> assign(logged: remember_logged(socket.assigns.logged, id))
+          |> then(&if(text == "", do: &1, else: log(&1, role, clip(text, 400), "")))
+
+        for %{"type" => "tool", "name" => name} = call <- parts, reduce: socket do
           socket ->
-            args = call["arguments"] || %{}
+            input = get_in(call, ["state", "input"])
 
             log(
               socket,
               role,
-              "#{name} #{truncate(tool_call(name, args), 200)}",
+              "#{name} #{clip(tool_call(name, input), 200)}",
               "text-base-content/70"
             )
         end
@@ -575,14 +590,32 @@ defmodule ConductorWeb.DashboardLive do
 
   defp log_entries(socket, _role, _event), do: socket
 
-  # A retry is logged once, when the live state first shows it.
-  defp log_retry(socket, conversation, role, %{"live" => %{"retry" => %{"at" => at} = retry}}) do
-    if socket.assigns.retries[conversation] == at do
-      socket
-    else
-      socket
-      |> assign(retries: Map.put(socket.assigns.retries, conversation, at))
-      |> log(role, "retrying: #{retry["error"]}", "text-warning")
+  # The ids of the messages logged, for as long as one may still be sent again; a page that stays open for weeks
+  # starts over instead of keeping every id it ever saw.
+  @logged_max 5_000
+
+  defp remember_logged(logged, id) do
+    logged = if MapSet.size(logged) >= @logged_max, do: MapSet.new(), else: logged
+    MapSet.put(logged, id)
+  end
+
+  defp clip(text, max), do: String.slice(text, 0, max)
+
+  # A retry is logged once, when its message first shows it (in an update: a snapshot is history).
+  defp log_retry(socket, conversation, role, %{"type" => "update", "messages" => messages})
+       when is_list(messages) do
+    for %{"type" => "assistant", "retry" => %{"at" => at} = retry} <- messages, reduce: socket do
+      socket ->
+        if socket.assigns.retries[conversation] == at do
+          socket
+        else
+          error = retry["error"]
+          error = if is_map(error), do: error["message"], else: error
+
+          socket
+          |> assign(retries: Map.put(socket.assigns.retries, conversation, at))
+          |> log(role, "retrying: #{error}", "text-warning")
+        end
     end
   end
 

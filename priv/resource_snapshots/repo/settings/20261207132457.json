@@ -25,6 +25,18 @@
       "type": "map"
     },
     {
+      "allow_nil?": true,
+      "default": "nil",
+      "generated?": false,
+      "precision": null,
+      "primary_key?": false,
+      "references": null,
+      "scale": null,
+      "size": null,
+      "source": "classifier_model",
+      "type": "map"
+    },
+    {
       "allow_nil?": false,
       "default": "3",
       "generated?": false,
@@ -55,7 +67,7 @@
   "custom_indexes": [],
   "custom_statements": [],
   "has_create_action": true,
-  "hash": "ADB0BA1FBC0F4AC061E413A7E9B7609C5E23998B0F82FCE625BCA7E42BC39982",
+  "hash": "C182CD835338BCBEC39AFA4BFACAB2F21BD79BBF5A69DA5E62DF4361FBBB4D9C",
   "identities": [],
   "multitenancy": {
     "attribute": null,

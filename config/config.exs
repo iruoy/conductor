@@ -56,11 +56,9 @@ config :spark,
     "Ash.Domain": [section_order: [:resources, :policies, :authorization, :domain, :execution]]
   ]
 
-config :conductor, Conductor.Runner,
-  executable: "node",
-  # Node runs the TypeScript sources itself (type stripping); `pnpm typecheck` checks them.
-  args: [Path.expand("../runner/src/main.ts", __DIR__)],
-  cd: Path.expand("../runner", __DIR__)
+# Conductor's opencode server (`Conductor.OpenCode.Server`); runtime.exs sets its password, MCP token and data
+# directory.
+config :conductor, Conductor.OpenCode, url: "http://127.0.0.1:4096"
 
 config :conductor, Conductor.Poller, interval: 60_000
 
@@ -103,6 +101,9 @@ config :logger, :default_formatter,
   metadata: [:request_id]
 
 config :phoenix, :json_library, JSON
+
+# Never log a provider key or sign-in code typed on /config, nor a password.
+config :phoenix, :filter_parameters, ["password", "api_key", "code"]
 
 # syntect highlights every language without a native Makeup lexer (see ConductorWeb.CodeHighlight), Erlang included.
 config :makeup_syntect, excluded_languages: ["elixir", "html_eex"]

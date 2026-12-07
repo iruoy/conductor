@@ -87,7 +87,6 @@ defmodule Conductor.MixProject do
     [
       setup: [
         "deps.get",
-        "cmd --cd runner pnpm install",
         "ecto.setup",
         "assets.setup",
         "assets.build"
@@ -108,8 +107,6 @@ defmodule Conductor.MixProject do
         "format",
         "ash.codegen --check",
         "cmd node --test assets/js/tool_output_scroller.test.mjs",
-        "cmd --cd runner pnpm typecheck",
-        "cmd --cd runner pnpm test",
         "test --warnings-as-errors"
       ]
     ]

@@ -10,6 +10,9 @@ defmodule ConductorWeb.Router do
     plug :put_secure_browser_headers
   end
 
+  # The MCP server of the opencode runner's agents (`Conductor.OpenCode.Server`); bearer-token protected.
+  forward "/mcp/opencode", ConductorWeb.OpenCodeMCP
+
   scope "/", ConductorWeb do
     pipe_through :browser
 

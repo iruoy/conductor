@@ -20,23 +20,26 @@ defmodule Conductor.Prompt do
   ## How to work
 
   - You are in a git working tree of `<%= @repo.name %>` on branch `<%= @branch %>`, created from `origin/<%= @base %>`.
-  <%= if @subtasks != [] do %>- Implement the subtasks with the `run_subagents` tool: one task per subtask that is not <%= @project.done_status %> yet, with its key, title, complexity (<%= Enum.join(complexities(@subtasks), ", ") %> as listed above), complete instructions (a subagent sees nothing but its instructions), and `dependsOn` from the dependencies above. The subtasks are listed by priority: where the dependencies leave you a choice, do the higher priority first. You may also implement small subtasks yourself.
-  - Before a subtask starts, move it to <%= @project.active_status %> with `set_issue_status`; once its work is committed, move it to <%= @project.done_status %>. Subagents have `set_issue_status` too, so you may leave this to them: tell them the issue number and both status names.
+  <%= if @subtasks != [] do %>- Implement the subtasks with the `subagent` tool, one subagent per subtask that is not <%= @project.done_status %> yet, choosing the agent by the subtask's complexity as listed above:<%= for c <- complexities(@subtasks) do %> `<%= @agents[c] %>` for <%= c %>,<% end %> and giving it complete instructions (a subagent sees nothing but its instructions). Subagents run in the background and report back to you when they finish: start the subtasks whose dependencies are done together, and start a subtask that depends on others only after they have reported back done. The subtasks are listed by priority: where the dependencies leave you a choice, do the higher priority first. You may also implement small subtasks yourself.
+  - Before a subtask starts, move it to <%= @project.active_status %> with `conductor_set_issue_status`; once its work is committed, move it to <%= @project.done_status %>. Subagents have `conductor_set_issue_status` too, so you may leave this to them: tell them the issue number and both status names.
   - Each subtask is committed separately with the message `[<%= @issue["key"] %>][#SUBTASK-NUMBER] subtask title` (subagents commit only the files they changed; tell them so).
+  - A subagent that needs a decision answers with `NEEDS_INPUT:` and its question: decide yourself or ask a human, then start that subtask again with the answer included.
   <% else %>- Commit your work with the message `[<%= @issue["key"] %>] <%= @issue["summary"] %>`.
   <% end %><%= if @test_command do %>- Run `<%= @test_command %>` before every push and fix what fails.
   <% end %>- Push to `origin <%= @branch %>` (`git push -u origin HEAD`). Never push to any other branch and never force-push.
   - Do not open a pull request; Conductor does that after you finish.
-  - When you need a decision only a human can make, use `ask_human` and stop.
+  - When you need a decision only a human can make, ask with the `question` tool; offer the options you see. The answer may take hours.
   - Finish with a short summary and a final line `DONE`, or `FAILED: <reason>` when you could not complete the issue.
   """
 
   EEx.function_from_string(:defp, :render_template, @template, [:assigns])
 
-  def render(issue, project, branch, base) do
+  @doc "The first message of run `run_id`, whose subagents are named by `Conductor.OpenCode.Server.subagent/2`."
+  def render(issue, project, branch, base, run_id) do
     repo = project.repo
 
     render_template(%{
+      agents: Map.new(~w(low medium high), &{&1, Conductor.OpenCode.Server.subagent(run_id, &1)}),
       project: project,
       issue: issue,
       subtasks: issue["subtasks"] || [],
@@ -60,7 +63,10 @@ defmodule Conductor.Prompt do
     end
   end
 
-  defp complexities(subtasks), do: subtasks |> Enum.map(&complexity/1) |> Enum.uniq()
+  defp complexities(subtasks) do
+    used = MapSet.new(subtasks, &complexity/1)
+    Enum.filter(~w(low medium high), &MapSet.member?(used, &1))
+  end
 
   defp blank_or(value, default), do: if(value in [nil, ""], do: default, else: value)
 end

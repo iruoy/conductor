@@ -1,7 +1,7 @@
 import Config
 
 if config_env() == :dev do
-  # Export sourced values so the Node runner inherits them as well.
+  # Export sourced values so the opencode server inherits them as well (provider API keys).
   Dotenvy.source!([Path.expand("../.env", __DIR__), System.get_env()])
   |> System.put_env()
 end
@@ -20,9 +20,15 @@ if config_env() != :test do
   config :conductor,
     workspace_root: System.get_env("CONDUCTOR_WORKSPACES", "~/conductor-workspaces")
 
-  if dir = System.get_env("CONDUCTOR_RUNNER_DATA") do
-    config :conductor, Conductor.Runner, env: [{"CONDUCTOR_RUNNER_DATA", dir}]
-  end
+  secret = fn -> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false) end
+  opencode = Application.get_env(:conductor, Conductor.OpenCode, [])
+
+  config :conductor, Conductor.OpenCode,
+    url: System.get_env("CONDUCTOR_OPENCODE_URL", opencode[:url]),
+    password: System.get_env("CONDUCTOR_OPENCODE_PASSWORD") || secret.(),
+    mcp_token: secret.(),
+    # Resolved here, not in config.exs: a release would otherwise keep the path on the machine that built it.
+    data_dir: System.get_env("CONDUCTOR_DATA", "data") |> Path.expand() |> Path.join("opencode")
 end
 
 if config_env() == :prod do

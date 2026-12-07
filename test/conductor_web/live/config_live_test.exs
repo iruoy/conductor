@@ -63,7 +63,7 @@ defmodule ConductorWeb.ConfigLiveTest do
     |> form("#settings-form",
       settings: %{
         max_concurrent: "2",
-        models: %{head: %{model: "faux/faux-1", reasoning: "high"}}
+        models: %{head: %{model: "faux/faux-1", variant: "high"}}
       }
     )
     |> render_submit()
@@ -72,7 +72,7 @@ defmodule ConductorWeb.ConfigLiveTest do
     assert settings.max_concurrent == 2
 
     assert settings.models == %{
-             "head" => %{"provider" => "faux", "modelId" => "faux-1", "reasoning" => "high"}
+             "head" => %{"providerID" => "faux", "id" => "faux-1", "variant" => "high"}
            }
 
     # Deleting asks first, in a dialog.
@@ -124,15 +124,15 @@ defmodule ConductorWeb.ConfigLiveTest do
 
     settings_fixture(%{
       models: %{
-        "head" => %{"provider" => "saved", "modelId" => "unlisted", "reasoning" => "medium"}
+        "head" => %{"providerID" => "saved", "id" => "unlisted", "variant" => "medium"}
       }
     })
 
     {:ok, view, _} = live(conn, ~p"/config")
     assert has_element?(view, "#model-head option[value='saved/unlisted'][selected]")
-    assert has_element?(view, "#reasoning-head option[value='medium'][selected]")
+    assert has_element?(view, "#variant-head option[value='medium'][selected]")
 
-    # Choosing a model offers its own reasoning levels and selects its default one.
+    # Choosing a model offers its own variants, starting at the model default.
     view
     |> form("#settings-form",
       settings: %{
@@ -141,11 +141,23 @@ defmodule ConductorWeb.ConfigLiveTest do
     )
     |> render_change(%{"_target" => ["settings", "models", "head", "model"]})
 
-    assert has_element?(view, "#reasoning-head option[value='high'][selected]")
-    assert has_element?(view, "#reasoning-low option[value='low']")
-    refute has_element?(view, "#reasoning-head option[value='medium']")
-    # A chosen model always has a level; only a role without a model can leave it unset.
-    refute has_element?(view, "#reasoning-head option[value='']")
+    assert has_element?(view, "#variant-head option[value='high']")
+    refute has_element?(view, "#variant-head option[value='high'][selected]")
+    assert has_element?(view, "#variant-low option[value='low']")
+    refute has_element?(view, "#variant-head option[value='medium']")
+    assert has_element?(view, "#variant-head option[value='']")
+
+    # A model without variants has nothing to choose, and a role without a model neither.
+    view
+    |> form("#settings-form", settings: %{models: %{low: %{model: "faux/faux-2"}}})
+    |> render_change(%{"_target" => ["settings", "models", "low", "model"]})
+
+    refute has_element?(view, "#variant-low")
+    refute has_element?(view, "#variant-medium")
+
+    view
+    |> form("#settings-form", settings: %{models: %{low: %{model: "faux/faux-1"}}})
+    |> render_change(%{"_target" => ["settings", "models", "low", "model"]})
 
     for role <- ~w(medium high) do
       assert view |> element("#model-#{role} option[value='']") |> render() =~ "Same as head"
@@ -156,16 +168,16 @@ defmodule ConductorWeb.ConfigLiveTest do
       max_concurrent: "21",
       prune_days: "0",
       models: %{
-        head: %{model: "faux/faux-1", reasoning: "high"},
-        low: %{model: "faux/faux-1", reasoning: "low"}
+        head: %{model: "faux/faux-1", variant: "high"},
+        low: %{model: "faux/faux-1", variant: "low"}
       }
     }
 
     view |> form("#settings-form", settings: params) |> render_submit()
     assert has_element?(view, "#settings-form", "must be less than or equal to 20")
     assert has_element?(view, "#model-head option[value='faux/faux-1'][selected]")
-    assert has_element?(view, "#reasoning-low option[value='low'][selected]")
-    assert Config.get_settings().models["head"]["provider"] == "saved"
+    assert has_element?(view, "#variant-low option[value='low'][selected]")
+    assert Config.get_settings().models["head"]["providerID"] == "saved"
 
     view
     |> form("#settings-form", settings: %{params | max_concurrent: "0", prune_days: "5"})
@@ -174,20 +186,56 @@ defmodule ConductorWeb.ConfigLiveTest do
     settings = Config.get_settings()
     assert settings.max_concurrent == 0
     assert settings.prune_days == 5
-    assert settings.models["low"]["reasoning"] == "low"
+    assert settings.models["low"]["variant"] == "low"
     assert Config.run_models(settings)["medium"] == settings.models["head"]
 
     view
     |> form("#settings-form", settings: %{models: %{low: %{model: ""}}})
     |> render_change(%{"_target" => ["settings", "models", "low", "model"]})
 
-    assert has_element?(view, "#reasoning-low option[value='']")
+    refute has_element?(view, "#variant-low")
 
     view
-    |> form("#settings-form", settings: %{models: %{low: %{model: "", reasoning: ""}}})
+    |> form("#settings-form", settings: %{models: %{low: %{model: ""}}})
     |> render_submit()
 
     refute Map.has_key?(Config.get_settings().models, "low")
+  end
+
+  test "the size suggestions model is one of opencode's decision models, or off", %{
+    conn: conn,
+    tmp_dir: dir
+  } do
+    stub_github()
+    start_workers(dir)
+    settings_fixture()
+    {:ok, view, _} = live(conn, ~p"/config")
+
+    # Only decision models are offered for it, and only chat models for the roles.
+    assert has_element?(view, "#classifier-model option[value='']", "Off")
+    refute has_element?(view, "#classifier-model option[selected]")
+    assert has_element?(view, "#classifier-model option[value='faux/decider-1']")
+    refute has_element?(view, "#classifier-model option[value='faux/faux-1']")
+    refute has_element?(view, "#model-head option[value='faux/decider-1']")
+
+    view
+    |> form("#settings-form", settings: %{classifier_model: "faux/decider-1"})
+    |> render_submit()
+
+    assert Config.get_settings().classifier_model == %{
+             "providerID" => "faux",
+             "id" => "decider-1"
+           }
+
+    assert has_element?(view, "#classifier-model option[value='faux/decider-1'][selected]")
+
+    # A saved model opencode no longer lists stays chosen.
+    settings_fixture(%{classifier_model: %{"providerID" => "gone", "id" => "decider"}})
+    {:ok, view, _} = live(conn, ~p"/config")
+    assert has_element?(view, "#classifier-model option[value='gone/decider'][selected]")
+
+    view |> form("#settings-form", settings: %{classifier_model: ""}) |> render_submit()
+    assert Config.get_settings().classifier_model == nil
   end
 
   test "delete failures remain visible and preserve records", %{conn: conn, tmp_dir: dir} do

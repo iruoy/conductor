@@ -21,19 +21,7 @@
       "references": null,
       "scale": null,
       "size": null,
-      "source": "conversation",
-      "type": "bigint"
-    },
-    {
-      "allow_nil?": false,
-      "default": "nil",
-      "generated?": false,
-      "precision": null,
-      "primary_key?": false,
-      "references": null,
-      "scale": null,
-      "size": null,
-      "source": "role",
+      "source": "qid",
       "type": "text"
     },
     {
@@ -45,7 +33,7 @@
       "references": null,
       "scale": null,
       "size": null,
-      "source": "entry",
+      "source": "text",
       "type": "text"
     },
     {
@@ -57,11 +45,11 @@
       "references": null,
       "scale": null,
       "size": null,
-      "source": "position",
-      "type": "bigint"
+      "source": "form",
+      "type": "map"
     },
     {
-      "allow_nil?": false,
+      "allow_nil?": true,
       "default": "nil",
       "generated?": false,
       "precision": null,
@@ -69,11 +57,11 @@
       "references": null,
       "scale": null,
       "size": null,
-      "source": "kind",
+      "source": "answer",
       "type": "text"
     },
     {
-      "allow_nil?": false,
+      "allow_nil?": true,
       "default": "nil",
       "generated?": false,
       "precision": null,
@@ -81,8 +69,20 @@
       "references": null,
       "scale": null,
       "size": null,
-      "source": "payload",
-      "type": "map"
+      "source": "answered_at",
+      "type": "utc_datetime"
+    },
+    {
+      "allow_nil?": false,
+      "default": "fragment(\"(now() AT TIME ZONE 'utc')\")",
+      "generated?": false,
+      "precision": null,
+      "primary_key?": false,
+      "references": null,
+      "scale": null,
+      "size": null,
+      "source": "inserted_at",
+      "type": "utc_datetime"
     },
     {
       "allow_nil?": false,
@@ -105,7 +105,7 @@
           "global": null,
           "strategy": null
         },
-        "name": "run_events_run_id_fkey",
+        "name": "questions_run_id_fkey",
         "on_delete": "delete",
         "on_update": null,
         "primary_key?": true,
@@ -124,12 +124,12 @@
   "custom_indexes": [],
   "custom_statements": [],
   "has_create_action": true,
-  "hash": "CA09D7CB6214C7B279B02C019523B264418FA05CCBE988DCA130D0B64C31D16F",
+  "hash": "A86BBED37BFBF586384DA28A68FB7F233863B6D183EE9C241C2D7EA441789A44",
   "identities": [
     {
       "all_tenants?": false,
       "base_filter": null,
-      "index_name": "run_events_run_id_conversation_entry_index",
+      "index_name": "questions_run_id_qid_index",
       "keys": [
         {
           "type": "atom",
@@ -137,14 +137,10 @@
         },
         {
           "type": "atom",
-          "value": "conversation"
-        },
-        {
-          "type": "atom",
-          "value": "entry"
+          "value": "qid"
         }
       ],
-      "name": "run_id_conversation_entry",
+      "name": "run_id_qid",
       "nils_distinct?": true,
       "where": null
     }
@@ -156,6 +152,6 @@
   },
   "repo": "Elixir.Conductor.Repo",
   "schema": null,
-  "table": "run_events",
+  "table": "questions",
   "temporal": null
 }

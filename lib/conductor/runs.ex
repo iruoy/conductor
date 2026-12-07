@@ -3,9 +3,10 @@ defmodule Conductor.Runs do
   Runs, their persisted transcripts, and their questions.
 
   Changes are broadcast on `"runs"` (`{:run_updated, run}`) and `"run:<id>"` (`{:run_updated, run}`,
-  `{:agent_event, payload}`, `{:question, question}`). A conversation's feed is a `snapshot` (its whole transcript and
-  live state) and then `update`s (new entries, and the live state when it changed). Entries and the compaction failure
-  are persisted, upserted by `(run_id, conversation, entry)`; the live state only travels over PubSub.
+  `{:agent_event, payload}`, `{:question, question}`). A conversation's feed (see `record_feed/4`) is a `snapshot`
+  (all its opencode messages and its live state) and then `update`s (the messages that are new or changed, and the
+  live state). Messages are persisted, upserted by `(run_id, conversation, entry)`; the live state only travels over
+  PubSub.
   """
   use Ash.Domain
   require Ash.Query
@@ -102,7 +103,7 @@ defmodule Conductor.Runs do
   def list_by_status(statuses) do
     Run
     |> Ash.Query.filter(status in ^statuses)
-    |> Ash.Query.sort(:inserted_at)
+    |> Ash.Query.sort([:inserted_at, :id])
     |> Ash.Query.load(project: :repo)
     |> Ash.read!()
   end
@@ -235,7 +236,7 @@ defmodule Conductor.Runs do
   def list_events(run_id, conversation \\ nil) do
     query =
       Event
-      |> Ash.Query.filter(run_id == ^run_id and kind != "conductor.compaction_status")
+      |> Ash.Query.filter(run_id == ^run_id)
       |> Ash.Query.sort([:conversation, :position, :id])
 
     query =
@@ -268,26 +269,24 @@ defmodule Conductor.Runs do
   end
 
   @doc """
-  The model each conversation of the run ran on, as `%{conversation => %{"provider" => _, "modelId" => _}}` with
-  `"reasoning"` when the agent asked for a level. A conversation that has no answer yet is left out.
+  The model each conversation of the run ran on, as `%{conversation => model}` in opencode's model reference shape
+  (`"providerID"`, `"id"`, and `"variant"` when one was chosen), from its first answer. A conversation that has no
+  answer yet is left out.
   """
   def conversation_models(run_id) do
-    # The runner stores the provider and model with every assistant message. This narrow Ecto query reads them
-    # from the first one of each conversation, without loading the transcript.
+    # Every assistant message names its model. This narrow Ecto query reads it from the first one of each
+    # conversation, without loading the transcript.
     Repo.all(
       from e in Event,
-        where: e.run_id == ^run_id and e.kind == "pi.assistant",
+        where: e.run_id == ^run_id and e.kind == "assistant",
         distinct: e.conversation,
         order_by: [e.conversation, e.position, e.id],
-        select:
-          {e.conversation, fragment("? #>> '{model,0,provider}'", e.payload),
-           fragment("? #>> '{model,0,model}'", e.payload),
-           fragment("? #>> '{model,0,thinkingLevel}'", e.payload)}
+        select: {e.conversation, fragment("?->'model'", e.payload)}
     )
-    |> Enum.flat_map(fn {conversation, provider, model, level} ->
-      case entry_model(%{"provider" => provider, "model" => model, "thinkingLevel" => level}) do
+    |> Enum.flat_map(fn {conversation, model} ->
+      case message_model(%{"model" => model}) do
         nil -> []
-        choice -> [{conversation, choice}]
+        model -> [{conversation, model}]
       end
     end)
     |> Map.new()
@@ -295,130 +294,110 @@ defmodule Conductor.Runs do
 
   @doc """
   How each conversation of the run last left off, as `%{conversation => :working | :ended | :error}`, read from its
-  last entry without loading the transcript. See `conversation_end/2`.
+  last message without loading the transcript. See `conversation_end/1`.
   """
   def conversation_ends(run_id) do
     Repo.all(
       from e in Event,
-        where: e.run_id == ^run_id and e.kind not in ["pi.system", "conductor.compaction_status"],
+        where: e.run_id == ^run_id and e.kind not in ["conductor.note", "compaction"],
         distinct: e.conversation,
-        order_by: [e.conversation, desc: e.id],
-        select: {e.conversation, e.kind, fragment("? #>> '{model,0,stopReason}'", e.payload)}
+        order_by: [e.conversation, desc: e.position, desc: e.id],
+        select: {e.conversation, e.payload}
     )
-    |> Map.new(fn {conversation, kind, stop} -> {conversation, conversation_end(kind, stop)} end)
+    |> Map.new(fn {conversation, message} -> {conversation, conversation_end(message)} end)
   end
 
   @doc """
-  What an entry of a conversation says about it: `:error` when the agent's answer stopped on an error, `:working`
-  when the agent has something to do next (it was told something, got a tool result, started a call, or stopped to
-  call a tool), and `:ended` otherwise.
+  What a conversation's last message says about it: `:error` when its execution failed or its last answer stopped
+  on an error, `:ended` when its execution finished (opencode's `idle` marker) or was interrupted, and `:working`
+  otherwise (it was told something, or the agent is still answering).
   """
-  def conversation_end("pi.assistant", "error"), do: :error
-  def conversation_end("pi.assistant", "toolUse"), do: :working
-  def conversation_end("pi.assistant", _stop), do: :ended
+  def conversation_end(%{"type" => "idle", "outcome" => "failed"}), do: :error
+  def conversation_end(%{"type" => "idle"}), do: :ended
+  def conversation_end(%{"type" => "assistant", "error" => %{}}), do: :error
+  def conversation_end(_message), do: :working
 
-  def conversation_end(kind, _stop) when kind in ~w(pi.user pi.tool-result),
-    do: :working
+  @doc "The model an assistant message names (`\"providerID\"`, `\"id\"`, `\"variant\"`), or `nil`."
+  def message_model(%{"model" => %{"providerID" => provider, "id" => id} = model})
+      when is_binary(provider) and is_binary(id),
+      do: Map.take(model, ["providerID", "id", "variant"])
 
-  def conversation_end(_kind, _stop), do: :ended
+  def message_model(_message), do: nil
 
   @doc """
-  The model an assistant message names, in the shape of a model choice (`"provider"`, `"modelId"`, and
-  `"reasoning"` when a level was asked for); `nil` when it names none.
+  Conversations whose last compaction failed, as `%{conversation => error message}`: opencode records each
+  compaction as a `compaction` message whose status ends `completed` or `failed`.
   """
-  def entry_model(%{"provider" => provider, "model" => model} = message)
-      when is_binary(provider) and is_binary(model) do
-    choice = %{"provider" => provider, "modelId" => model}
-
-    case message["thinkingLevel"] do
-      level when is_binary(level) and level != "" -> Map.put(choice, "reasoning", level)
-      _ -> choice
-    end
-  end
-
-  def entry_model(_message), do: nil
-
-  @doc "Persistent compaction failures by conversation, separate from transcript entries."
   def compaction_failures(run_id) do
-    Event
-    |> Ash.Query.filter(run_id == ^run_id and kind == "conductor.compaction_status")
-    |> Ash.read!()
-    |> Enum.flat_map(fn event ->
-      case event.payload["failure"] do
-        %{"error" => error} when is_binary(error) -> [{event.conversation, error}]
-        _ -> []
-      end
+    Repo.all(
+      from e in Event,
+        where: e.run_id == ^run_id and e.kind == "compaction",
+        distinct: e.conversation,
+        order_by: [e.conversation, desc: e.position, desc: e.id],
+        select: {e.conversation, e.payload}
+    )
+    |> Enum.flat_map(fn
+      {conversation, %{"status" => "failed"} = message} ->
+        [{conversation, get_in(message, ["error", "message"]) || "Compaction failed"}]
+
+      _ ->
+        []
     end)
     |> Map.new()
   end
 
-  @doc "Adds a note from Conductor itself (such as setup output) to the run's transcript, as conversation 0."
+  @doc "Adds a note from Conductor itself (such as setup output) to the run's transcript, as conversation `conductor`."
   def record_note(run_id, key, payload) do
-    upsert_events([row(run_id, 0, "conductor", "n:" <> key, nil, "conductor.note", payload)])
+    upsert_events([
+      row(run_id, "conductor", "conductor", "n:" <> key, nil, "conductor.note", payload)
+    ])
+
     :ok
   end
 
-  @doc "Stores what a runner event says about a run and rebroadcasts it."
-  def ingest(%{"type" => "agent_event", "run_id" => run_id} = message) do
-    %{"conversation" => conversation, "role" => role, "event" => event} = message
+  @doc """
+  Stores what changed in one conversation of a run and broadcasts it on `run:<id>` as
+  `{:agent_event, %{conversation: session, role: role, event: event}}`. `event` is
+  `%{"type" => "snapshot" | "update", "messages" => [...], "live" => live}`; see `Conductor.OpenCode.Runner` for
+  the live state.
+  """
+  def record_feed(run_id, conversation, role, event) do
     persist(run_id, conversation, role, event)
     payload = %{conversation: conversation, role: role, event: event}
     Phoenix.PubSub.broadcast(@pubsub, "run:" <> run_id, {:agent_event, payload})
   end
 
-  def ingest(%{"type" => "question", "run_id" => run_id, "qid" => qid, "text" => text}) do
-    # A question for a run Phoenix does not know is dropped.
-    if Ash.get!(Run, run_id, not_found_error?: false), do: upsert_question(run_id, qid, text)
-    :ok
-  end
-
-  def ingest(%{"type" => "run_state", "run_id" => run_id, "status" => status})
-      when status in ~w(running waiting_for_input) do
+  @doc """
+  What the runner says the run is doing now: `:running` or `:waiting_for_input`. Unknown runs are ignored. A
+  status the runner gave at `as_of` does not overwrite the run when it changed in a later second: the runner stores
+  its own changes. (Run times are kept to the second: a change in the same second is overwritten.)
+  """
+  def set_run_state(run_id, status, as_of \\ nil) when status in [:running, :waiting_for_input] do
     case Ash.get!(Run, run_id, not_found_error?: false) do
-      %Run{} = run ->
-        case status do
-          "running" -> resume(run)
-          "waiting_for_input" -> wait_for_input(run)
-        end
-
-      nil ->
-        :ok
+      nil -> :ok
+      run -> unless changed_since?(run, as_of), do: put_run_state(run, status)
     end
 
     :ok
   end
 
-  def ingest(_event), do: :ok
+  defp changed_since?(_run, nil), do: false
+  defp changed_since?(%Run{updated_at: nil}, _as_of), do: false
 
-  defp persist(run_id, conversation, role, %{"type" => "snapshot"} = event) do
-    rows = Enum.map(event["entries"] || [], &entry_row(run_id, conversation, role, &1))
+  defp changed_since?(%Run{updated_at: updated_at}, as_of),
+    do: DateTime.compare(updated_at, as_of) == :gt
 
-    upsert_events(
-      rows ++ [compaction_row(run_id, conversation, role, event["compactionFailure"])]
-    )
-  end
+  defp put_run_state(run, :running), do: resume(run)
+  defp put_run_state(run, :waiting_for_input), do: wait_for_input(run)
 
-  defp persist(run_id, conversation, role, %{"type" => "update"} = event) do
-    rows = Enum.map(event["entries"] || [], &entry_row(run_id, conversation, role, &1))
-
-    rows =
-      if Map.has_key?(event, "compactionFailure"),
-        do: rows ++ [compaction_row(run_id, conversation, role, event["compactionFailure"])],
-        else: rows
-
+  defp persist(run_id, conversation, role, event) do
+    rows = Enum.map(event["messages"] || [], &message_row(run_id, conversation, role, &1))
     if rows != [], do: upsert_events(rows)
   end
 
-  defp persist(_run_id, _conversation, _role, _event), do: :ok
-
-  defp compaction_row(run_id, conversation, role, failure) do
-    row(run_id, conversation, role, "s:compaction", nil, "conductor.compaction_status", %{
-      "failure" => failure
-    })
-  end
-
-  defp entry_row(run_id, conversation, role, %{"id" => id, "kind" => kind} = entry) do
-    row(run_id, conversation, role, "e:#{id}", id, kind, entry)
+  defp message_row(run_id, conversation, role, %{"id" => id, "type" => type} = message) do
+    position = get_in(message, ["time", "created"])
+    row(run_id, conversation, role, id, position, type, message)
   end
 
   defp row(run_id, conversation, role, entry, position, kind, payload) do
@@ -433,10 +412,8 @@ defmodule Conductor.Runs do
     }
   end
 
-  # System entries repeat the whole tool list and prompt; the transcript does not need them.
   defp upsert_events(rows) do
     rows
-    |> Enum.reject(&(&1.kind == "pi.system"))
     |> Enum.chunk_every(100)
     |> Enum.each(fn chunk ->
       result =
@@ -462,7 +439,8 @@ defmodule Conductor.Runs do
   def list_questions(run_id) do
     Question
     |> Ash.Query.filter(run_id == ^run_id)
-    |> Ash.Query.sort(:inserted_at)
+    # Times are kept to the second: the id keeps questions asked in the same second in the order they came.
+    |> Ash.Query.sort([:inserted_at, :id])
     |> Ash.read!()
   end
 
@@ -470,10 +448,16 @@ defmodule Conductor.Runs do
     Question |> Ash.Query.filter(run_id == ^run_id and qid == ^qid) |> Ash.read_one!()
   end
 
-  def upsert_question(run_id, qid, text) do
-    Question
-    |> Ash.Changeset.for_create(:create, %{run_id: run_id, qid: qid, text: text})
-    |> persist(:create)
+  @doc "Stores a question (a known one keeps its answer). `form` is the opencode form, or `nil`."
+  def upsert_question(run_id, qid, text, form \\ nil) do
+    # A question for a run Phoenix does not know is dropped.
+    if Ash.get!(Run, run_id, not_found_error?: false) do
+      Question
+      |> Ash.Changeset.for_create(:create, %{run_id: run_id, qid: qid, text: text, form: form})
+      |> persist(:create)
+    else
+      {:error, :unknown_run}
+    end
   end
 
   def answer_question(%Question{} = question, answer) do
@@ -482,10 +466,16 @@ defmodule Conductor.Runs do
     |> persist(:update)
   end
 
-  @doc "Takes over the runner's view of questions after a restart: marks answered ones, adds missing ones."
-  def sync_questions(run_id, questions) do
-    for %{"qid" => qid, "text" => text, "answered" => answered} <- questions do
-      {:ok, question} = upsert_question(run_id, qid, text)
+  @doc """
+  Takes over the runner's questions after a restart: adds missing ones, marks answered ones, and withdraws open
+  questions the runner no longer has (a form that went with an opencode restart; the agent asks again).
+  `asked_at` is when the runner was asked for `questions`: a question stored since then is not withdrawn.
+  """
+  def sync_questions(run_id, questions, asked_at \\ nil) do
+    known = MapSet.new(questions, & &1.qid)
+
+    for %{qid: qid, text: text, answered: answered} = q <- questions do
+      {:ok, question} = upsert_question(run_id, qid, text, q[:form])
 
       if answered and is_nil(question.answered_at) do
         question
@@ -494,6 +484,25 @@ defmodule Conductor.Runs do
       end
     end
 
+    # A question stored since the runner was asked (`asked_at`, to the second) may be one it opened after it
+    # answered: it is kept.
+    open =
+      for %Question{answered_at: nil, qid: qid} = question <- list_questions(run_id),
+          is_nil(asked_at) or DateTime.compare(question.inserted_at, asked_at) == :lt,
+          do: qid
+
+    withdraw_questions(run_id, Enum.reject(open, &MapSet.member?(known, &1)))
+  end
+
+  @doc "Withdraws the open questions of a run among `qids`; answered ones stay."
+  def withdraw_questions(run_id, qids) do
+    for %Question{answered_at: nil, qid: qid} = question <- list_questions(run_id),
+        qid in qids,
+        do: withdraw_question(question)
+
     :ok
   end
+
+  @doc "Removes an open question the agent will not get an answer to (it asks again)."
+  def withdraw_question(%Question{} = question), do: Ash.destroy!(question)
 end

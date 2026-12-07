@@ -3,7 +3,7 @@ defmodule Conductor.RunsTest do
   import Conductor.Fixtures
   alias Conductor.Runs
 
-  @idle %{"busy" => false, "message" => nil, "retry" => nil, "tools" => [], "inbox" => []}
+  @idle %{"busy" => false, "streaming" => nil, "output" => %{}, "inbox" => []}
 
   describe "runs" do
     test "create_run numbers attempts and broadcasts to both topics with the project loaded" do
@@ -83,25 +83,38 @@ defmodule Conductor.RunsTest do
     end
   end
 
-  describe "ingest/1 of run_state" do
+  describe "set_run_state/3" do
     test "moves a run between running and waiting, ignoring duplicates, stale states and unknown runs" do
       run = run_fixture(project_fixture(), "SHOP-22", %{status: :running})
       Runs.subscribe(run.id)
-      event = %{"type" => "run_state", "run_id" => run.id, "status" => "running"}
 
-      assert :ok = Runs.ingest(event)
+      assert :ok = Runs.set_run_state(run.id, :running)
       refute_received {:run_updated, _}
-      assert :ok = Runs.ingest(%{event | "status" => "waiting_for_input"})
+      assert :ok = Runs.set_run_state(run.id, :waiting_for_input)
       assert_receive {:run_updated, %{status: :waiting_for_input}}
-      assert :ok = Runs.ingest(%{event | "status" => "waiting_for_input"})
+      assert :ok = Runs.set_run_state(run.id, :waiting_for_input)
       refute_received {:run_updated, _}
 
       {:ok, _} = Runs.fail(Runs.get_run!(run.id), %{error: "original"})
       assert_receive {:run_updated, %{status: :failed}}
-      assert :ok = Runs.ingest(event)
-      assert :ok = Runs.ingest(%{event | "run_id" => "missing"})
+      assert :ok = Runs.set_run_state(run.id, :running)
+      assert :ok = Runs.set_run_state("missing", :running)
       assert %{status: :failed, error: "original"} = Runs.get_run!(run.id)
       refute_received {:run_updated, _}
+    end
+
+    test "keeps a status stored since the runner gave its own" do
+      run = run_fixture(project_fixture(), "SHOP-23", %{status: :running})
+      asked_at = DateTime.add(DateTime.utc_now(:second), -1, :second)
+      # The runner opened a question after it answered.
+      assert :ok = Runs.set_run_state(run.id, :waiting_for_input)
+
+      assert :ok = Runs.set_run_state(run.id, :running, asked_at)
+      assert %{status: :waiting_for_input} = Runs.get_run!(run.id)
+
+      # A status stored before the runner was asked is the runner's to change.
+      assert :ok = Runs.set_run_state(run.id, :running, DateTime.add(asked_at, 2, :second))
+      assert %{status: :running} = Runs.get_run!(run.id)
     end
   end
 
@@ -110,9 +123,8 @@ defmodule Conductor.RunsTest do
       {:ok, run} = Runs.create_run(project_fixture(), "SHOP-30", snapshot("SHOP-30"))
       {:ok, run} = Runs.pump(run)
       {:ok, run} = Runs.provision_end(run)
-      state = %{"type" => "run_state", "run_id" => run.id, "status" => "waiting_for_input"}
-      assert :ok = Runs.ingest(state)
-      assert :ok = Runs.ingest(%{state | "status" => "running"})
+      assert :ok = Runs.set_run_state(run.id, :waiting_for_input)
+      assert :ok = Runs.set_run_state(run.id, :running)
       {:ok, run} = Runs.settle(Runs.get_run!(run.id), %{outcome: "completed", summary: "Done"})
       {:ok, run} = Runs.complete(run, %{pr_url: "https://github.com/acme/shop/pull/7"})
 
@@ -130,7 +142,7 @@ defmodule Conductor.RunsTest do
       {:ok, run} = Runs.set_branch(run, %{branch: "conductor/shop-34"})
       {:ok, run} = Runs.clear_workspace(run)
       assert {:error, %Ash.Error.Invalid{}} = Runs.complete(run)
-      :ok = Runs.ingest(%{"type" => "run_state", "run_id" => run.id, "status" => "running"})
+      :ok = Runs.set_run_state(run.id, :running)
 
       assert Enum.map(Runs.status_history(run.id), & &1.status) ==
                ~w(picked_up provisioning running)a
@@ -143,138 +155,218 @@ defmodule Conductor.RunsTest do
     test "replays keep the original text and answer, and every write is broadcast" do
       run = run_fixture(project_fixture(), "SHOP-1")
       Runs.subscribe(run.id)
-      {:ok, question} = Runs.upsert_question(run.id, "q1", "original")
-      assert_receive {:question, %{qid: "q1", answer: nil}}
+      form = %{"id" => "frm_1", "fields" => [%{"key" => "q0", "title" => "Which?"}]}
+      {:ok, question} = Runs.upsert_question(run.id, "frm_1", "original", form)
+      assert_receive {:question, %{qid: "frm_1", answer: nil, form: ^form}}
       {:ok, _} = Runs.answer_question(question, "yes")
-      assert_receive {:question, %{qid: "q1", answer: "yes"}}
+      assert_receive {:question, %{qid: "frm_1", answer: "yes"}}
 
-      ingest = %{"type" => "question", "run_id" => run.id, "qid" => "q1", "text" => "replaced"}
-      assert :ok = Runs.ingest(ingest)
-      assert_receive {:question, %{id: id, text: "original", answer: "yes"}}
+      assert {:ok, %{id: id, text: "original", answer: "yes"}} =
+               Runs.upsert_question(run.id, "frm_1", "replaced")
+
+      assert_receive {:question, %{id: ^id}}
       assert id == question.id
 
-      assert :ok = Runs.ingest(%{ingest | "run_id" => "missing"})
+      assert {:error, :unknown_run} = Runs.upsert_question("missing", "frm_1", "x")
       refute_receive {:question, _}
     end
 
-    test "sync_questions marks answered ones and adds missing ones" do
+    test "sync_questions marks answered ones, adds missing ones and withdraws vanished ones" do
       run = run_fixture(project_fixture(), "SHOP-1")
+      Runs.subscribe(run.id)
       {:ok, _} = Runs.upsert_question(run.id, "q1", "Known?")
+      {:ok, _} = Runs.upsert_question(run.id, "frm_gone", "Gone?", %{"id" => "frm_gone"})
 
       assert :ok =
                Runs.sync_questions(run.id, [
-                 %{"qid" => "q1", "text" => "Known?", "answered" => true},
-                 %{"qid" => "q2", "text" => "New?", "answered" => false}
+                 %{qid: "q1", text: "Known?", answered: true, form: nil},
+                 %{qid: "q2", text: "New?", answered: false, form: nil}
                ])
 
       assert [%{qid: "q1", answered_at: %DateTime{}}, %{qid: "q2", answered_at: nil}] =
                Runs.list_questions(run.id)
+
+      assert_receive {:question_withdrawn, %{qid: "frm_gone"}}
+    end
+
+    test "sync_questions keeps a question stored since the runner was asked" do
+      run = run_fixture(project_fixture(), "SHOP-1")
+      Runs.subscribe(run.id)
+      asked_at = DateTime.utc_now(:second)
+      # Opened by the runner after it answered, so not among the questions it gave.
+      {:ok, _} = Runs.upsert_question(run.id, "frm_new", "New?", %{"id" => "frm_new"})
+
+      assert :ok = Runs.sync_questions(run.id, [], asked_at)
+
+      assert [%{qid: "frm_new", answered_at: nil}] = Runs.list_questions(run.id)
+      refute_receive {:question_withdrawn, _}
     end
   end
 
-  describe "ingest/1 of agent events" do
-    test "an update without entries is broadcast and persists nothing" do
-      run = run_fixture(project_fixture(), "CODE-1")
+  describe "record_feed/4" do
+    @messages "test/support/opencode_messages.json" |> File.read!() |> JSON.decode!()
+
+    defp feed(run, event, conversation \\ "ses_head", role \\ "head"),
+      do: Runs.record_feed(run.id, conversation, role, event)
+
+    defp message(id, type, created, extra \\ %{}),
+      do: Map.merge(%{"id" => id, "type" => type, "time" => %{"created" => created}}, extra)
+
+    test "stores opencode messages by id and broadcasts the event" do
+      run = run_fixture(project_fixture(), "SHOP-1")
       Runs.subscribe(run.id)
+      event = %{"type" => "snapshot", "messages" => @messages, "live" => @idle}
 
-      nested = %{"callId" => "code/c1", "name" => "bash", "parentCallId" => "code"}
-      event = %{"type" => "update", "live" => %{@idle | "busy" => true, "tools" => [nested]}}
+      feed(run, event)
+      assert_receive {:agent_event, %{conversation: "ses_head", role: "head", event: ^event}}
 
-      ingest(run, event)
-      assert_receive {:agent_event, %{conversation: 1, role: "head", event: ^event}}
-      assert Runs.list_events(run.id) == []
+      events = Runs.list_events(run.id, "ses_head")
+      assert Enum.map(events, & &1.entry) == Enum.map(@messages, & &1["id"])
+      assert [%{kind: "user", role: "head"} | _] = events
+      assert List.last(events).kind == "idle"
       refute_received {:run_updated, _}
     end
 
-    test "entries and notes are ordered by conversation, position and id" do
+    test "an update without messages is broadcast and persists nothing" do
+      run = run_fixture(project_fixture(), "CODE-1")
+      Runs.subscribe(run.id)
+      event = %{"type" => "update", "live" => %{@idle | "busy" => true}}
+
+      feed(run, event)
+      assert_receive {:agent_event, %{conversation: "ses_head", event: ^event}}
+      assert Runs.list_events(run.id) == []
+    end
+
+    test "messages and notes are ordered by conversation, time and id" do
       run = run_fixture(project_fixture(), "SHOP-1")
 
-      for {id, kind} <- [{1, "pi.user"}, {2, "pi.assistant"}, {3, "pi.tool-result"}],
-          do: ingest(run, %{"type" => "update", "entries" => [%{"id" => id, "kind" => kind}]})
+      for {id, type, created} <- [
+            {"msg_2", "assistant", 20},
+            {"msg_1", "user", 10},
+            {"msg_3", "idle", 30}
+          ],
+          do: feed(run, %{"type" => "update", "messages" => [message(id, type, created)]})
 
       Runs.record_note(run.id, "finished", %{"text" => "Finished"})
 
-      assert Enum.map(Runs.list_events(run.id), & &1.entry) == ["n:finished", "e:1", "e:2", "e:3"]
-      assert Enum.map(Runs.list_events(run.id, 1), & &1.entry) == ["e:1", "e:2", "e:3"]
+      assert Enum.map(Runs.list_events(run.id, "ses_head"), & &1.entry) == [
+               "msg_1",
+               "msg_2",
+               "msg_3"
+             ]
+
+      assert "n:finished" in Enum.map(Runs.list_events(run.id), & &1.entry)
     end
 
     test "conversations are listed in the order they started" do
       run = run_fixture(project_fixture(), "SHOP-1")
-      entry = %{"type" => "update", "entries" => [%{"id" => 1, "kind" => "pi.user"}]}
-      ingest(run, entry, 2, "sub:#7")
-      ingest(run, entry)
+
+      feed(
+        run,
+        %{"type" => "update", "messages" => [message("msg_s", "user", 5)]},
+        "ses_sub",
+        "sub:#7"
+      )
+
+      feed(run, %{"type" => "update", "messages" => [message("msg_h", "user", 10)]})
       Runs.record_note(run.id, "finished", %{"text" => "Finished"})
 
-      assert Runs.conversations(run.id) == [{2, "sub:#7"}, {1, "head"}, {0, "conductor"}]
+      assert Runs.conversations(run.id) == [
+               {"ses_sub", "sub:#7"},
+               {"ses_head", "head"},
+               {"conductor", "conductor"}
+             ]
     end
 
-    test "snapshot replays update payloads in place and drop system entries" do
+    test "a changed message replaces the stored one in place" do
       run = run_fixture(project_fixture(), "SHOP-1")
       # More than one insert chunk of 100.
-      entries = for id <- 1..201, do: %{"id" => id, "kind" => "pi.assistant", "text" => "old"}
-      system = %{"id" => 0, "kind" => "pi.system"}
+      messages = for n <- 1..201, do: message("msg_#{n}", "assistant", n, %{"content" => []})
 
-      ingest(run, %{"type" => "snapshot", "entries" => [system | entries], "live" => @idle})
-      before = Runs.list_events(run.id, 1)
+      feed(run, %{"type" => "snapshot", "messages" => messages, "live" => @idle})
+      before = Runs.list_events(run.id, "ses_head")
 
-      updated = Enum.map(entries, &Map.put(&1, "text", "new"))
-      ingest(run, %{"type" => "snapshot", "entries" => [system | updated], "live" => @idle})
-      after_replay = Runs.list_events(run.id, 1)
+      done = Enum.map(messages, &Map.put(&1, "finish", "stop"))
+      feed(run, %{"type" => "update", "messages" => done})
+      after_update = Runs.list_events(run.id, "ses_head")
 
-      assert length(after_replay) == 201
-      assert Enum.map(after_replay, & &1.id) == Enum.map(before, & &1.id)
-      assert Enum.map(after_replay, & &1.position) == Enum.to_list(1..201)
-      assert Enum.all?(after_replay, &(&1.payload["text"] == "new"))
+      assert length(after_update) == 201
+      assert Enum.map(after_update, & &1.id) == Enum.map(before, & &1.id)
+      assert Enum.map(after_update, & &1.position) == Enum.to_list(1..201)
+      assert Enum.all?(after_update, &(&1.payload["finish"] == "stop"))
     end
 
     test "invalid transcript rows are logged and dropped without raising" do
       run = run_fixture(project_fixture(), "SHOP-12")
 
       assert ExUnit.CaptureLog.capture_log(fn ->
-               ingest(run, %{"type" => "snapshot", "entries" => [%{"id" => 1, "kind" => nil}]})
+               feed(run, %{
+                 "type" => "snapshot",
+                 "messages" => [%{"id" => "msg_1", "type" => nil}]
+               })
              end) =~ "dropping transcript events"
 
       assert Runs.list_events(run.id) == []
     end
 
-    test "compaction failures are kept apart from the transcript until a feed clears them" do
+    test "how each conversation ended, and its last compaction failure" do
       run = run_fixture(project_fixture(), "COMPACT-1", %{status: :running})
-      ingest(run, %{"type" => "update", "entries" => [%{"id" => 1, "kind" => "pi.user"}]})
-      failure = %{"taskId" => 7, "reason" => "threshold", "error" => "Provider unavailable"}
-      ingest(run, %{"type" => "update", "compactionFailure" => failure})
-      assert Runs.compaction_failures(run.id) == %{1 => "Provider unavailable"}
-      assert [%{kind: "pi.user"}] = Runs.list_events(run.id)
-      assert Runs.conversation_ends(run.id) == %{1 => :working}
+      feed(run, %{"type" => "update", "messages" => [message("msg_1", "user", 1)]})
+      assert Runs.conversation_ends(run.id) == %{"ses_head" => :working}
 
-      # An update that says nothing of compaction leaves the failure as it is.
-      ingest(run, %{"type" => "update", "live" => @idle})
-      assert Runs.compaction_failures(run.id) == %{1 => "Provider unavailable"}
-      ingest(run, %{"type" => "update", "compactionFailure" => nil})
+      failed = %{
+        "status" => "failed",
+        "reason" => "auto",
+        "error" => %{"message" => "Provider unavailable"}
+      }
+
+      feed(run, %{"type" => "update", "messages" => [message("msg_2", "compaction", 2, failed)]})
+      assert Runs.compaction_failures(run.id) == %{"ses_head" => "Provider unavailable"}
+
+      completed = %{"status" => "completed", "reason" => "auto"}
+
+      feed(run, %{
+        "type" => "update",
+        "messages" => [message("msg_3", "compaction", 3, completed)]
+      })
+
       assert Runs.compaction_failures(run.id) == %{}
 
-      # A snapshot always says, and replaces what an update said.
-      ingest(run, %{"type" => "update", "compactionFailure" => failure})
-      ingest(run, %{"type" => "snapshot", "entries" => [], "compactionFailure" => nil})
-      assert Runs.compaction_failures(run.id) == %{}
+      feed(run, %{
+        "type" => "update",
+        "messages" => [message("msg_4", "idle", 4, %{"outcome" => "succeeded"})]
+      })
+
+      feed(
+        run,
+        %{
+          "type" => "update",
+          "messages" => [message("msg_5", "idle", 5, %{"outcome" => "failed"})]
+        },
+        "ses_sub",
+        "sub:x"
+      )
+
+      assert Runs.conversation_ends(run.id) == %{"ses_head" => :ended, "ses_sub" => :error}
     end
 
     test "conversation_models/1 reads each conversation's model from its first answer" do
       run = run_fixture(project_fixture(), "SHOP-60")
 
-      answer = fn conversation, role, id, message ->
-        entry = %{"id" => id, "kind" => "pi.assistant", "model" => [message]}
-        ingest(run, %{"type" => "update", "entries" => [entry]}, conversation, role)
+      answer = fn conversation, role, id, created, model ->
+        message = message(id, "assistant", created, %{"model" => model})
+        feed(run, %{"type" => "update", "messages" => [message]}, conversation, role)
       end
 
-      faux = %{"role" => "assistant", "provider" => "faux", "model" => "faux-1"}
-      answer.(1, "head", 2, Map.put(faux, "thinkingLevel", "high"))
-      answer.(1, "head", 5, %{faux | "model" => "faux-later"})
-      answer.(2, "sub:#7", 3, %{faux | "model" => "faux-small"})
-      answer.(3, "sub:#8", 4, %{"role" => "assistant"})
+      faux = %{"providerID" => "faux", "id" => "faux-1"}
+      answer.("ses_head", "head", "msg_2", 2, Map.put(faux, "variant", "high"))
+      answer.("ses_head", "head", "msg_5", 5, %{faux | "id" => "faux-later"})
+      answer.("ses_a", "sub:#7", "msg_3", 3, %{faux | "id" => "faux-small"})
+      answer.("ses_b", "sub:#8", "msg_4", 4, nil)
 
       assert Runs.conversation_models(run.id) == %{
-               1 => %{"provider" => "faux", "modelId" => "faux-1", "reasoning" => "high"},
-               2 => %{"provider" => "faux", "modelId" => "faux-small"}
+               "ses_head" => %{"providerID" => "faux", "id" => "faux-1", "variant" => "high"},
+               "ses_a" => %{"providerID" => "faux", "id" => "faux-small"}
              }
     end
   end
@@ -324,15 +416,5 @@ defmodule Conductor.RunsTest do
         assert actual == expected
       end
     end
-  end
-
-  defp ingest(run, event, conversation \\ 1, role \\ "head") do
-    Runs.ingest(%{
-      "type" => "agent_event",
-      "run_id" => run.id,
-      "conversation" => conversation,
-      "role" => role,
-      "event" => event
-    })
   end
 end

@@ -30,6 +30,7 @@ defmodule Conductor.Repo.Migrations.Initial do
       add :id, :bigserial, null: false, primary_key: true
       add :qid, :text, null: false
       add :text, :text, null: false
+      add :form, :map
       add :answer, :text
       add :answered_at, :utc_datetime
 
@@ -71,7 +72,7 @@ defmodule Conductor.Repo.Migrations.Initial do
 
     create table(:run_events, primary_key: false) do
       add :id, :bigserial, null: false, primary_key: true
-      add :conversation, :bigint, null: false
+      add :conversation, :text, null: false
       add :role, :text, null: false
       add :entry, :text, null: false
       add :position, :bigint
@@ -174,6 +175,7 @@ defmodule Conductor.Repo.Migrations.Initial do
     create table(:settings, primary_key: false) do
       add :id, :bigserial, null: false, primary_key: true
       add :models, :map, null: false, default: %{}
+      add :classifier_model, :map
       add :max_concurrent, :bigint, null: false, default: 3
       add :prune_days, :bigint, null: false, default: 7
     end

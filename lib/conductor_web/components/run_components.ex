@@ -1,7 +1,16 @@
 defmodule ConductorWeb.RunComponents do
-  @moduledoc "Pieces shared by the run pages: the status chip, durations and times, and transcript items."
+  @moduledoc """
+  Pieces shared by the run pages: the status chip, durations and times, and the transcript of a conversation.
+
+  A conversation is an opencode session; its transcript is the session's messages (see `Conductor.Runs.Event`).
+  `transcript/3` and `add_entry/4` turn them into the items the run page streams: what the agent was told, each
+  answer of the agent with its text, reasoning and tool calls (a call carries its own result), how executions and
+  compactions went, and Conductor's own notes. A turn runs from what the agent was told to the answer it stops with;
+  once it has that answer, the answers that led up to it fold into one item of kind `work`.
+  """
 
   @markdown_parse_ms 250
+  @output_max 8000
 
   # The default sanitizer drops `<input>`, and with it the checkbox of a task list item. Raw HTML in the text is
   # already escaped, so the only input is a task list's, and it is always made a checkbox that cannot be toggled.
@@ -15,6 +24,7 @@ defmodule ConductorWeb.RunComponents do
 
   use Phoenix.Component
   import ConductorWeb.CoreComponents, only: [icon: 1]
+  alias Conductor.OpenCode.Feed
 
   attr :status, :atom, required: true, doc: "a `Conductor.Runs.Run` status"
   attr :id, :string, default: nil
@@ -94,281 +104,235 @@ defmodule ConductorWeb.RunComponents do
     Calendar.strftime(local, if(today?, do: "%H:%M", else: "%-d %b %H:%M"))
   end
 
-  # The DOM id of a persisted or live transcript item.
-  defp item_dom_id(conversation, entry),
-    do: "ev-#{conversation}-#{String.replace(entry, ~r/[^A-Za-z0-9_-]/, "-")}"
+  @doc "A model reference (`%{\"providerID\", \"id\", \"variant\"}`) as `provider/model`."
+  def model_id(%{"providerID" => provider, "id" => id}), do: "#{provider}/#{id}"
+  def model_id(%{"id" => id}), do: id
+  def model_id(_model), do: "Unknown model"
 
-  @doc "Turns a persisted `Conductor.Runs.Event` into a transcript item."
-  def item(%Conductor.Runs.Event{} = event) do
-    %{
-      id: item_dom_id(event.conversation, event.entry),
-      kind: event.kind,
-      payload: event.payload,
-      context_entries: context_entry(event.conversation, event.payload)
-    }
-  end
-
-  @doc "Turns a live `message_end` entry into a transcript item."
-  def item(conversation, %{"id" => id, "kind" => kind} = entry) do
-    %{
-      id: item_dom_id(conversation, "e:#{id}"),
-      kind: kind,
-      payload: entry,
-      context_entries: context_entry(conversation, entry)
-    }
-  end
-
-  defp context_entry(conversation, %{"id" => id, "kind" => kind}) when is_integer(id),
-    do: [%{conversation: conversation, entry: id, kind: kind}]
-
-  defp context_entry(_conversation, _payload), do: []
+  # ─── Transcript ─────────────────────────────────────────────────────────
 
   @doc """
-  What a list of transcript items shows: the agent's texts and, between them, what it did to get there. Its
-  thinking and its tool calls are steps; the steps between two texts make one group (kind `steps`), also when
-  they come from several messages, and each tool result goes onto its call. The first thing it was told is marked
-  `first`: that is the issue.
+  The DOM id of a transcript entry: `ev-<conversation>-<entry>`, where the entry is the opencode message id (or
+  the key of a Conductor note).
   """
-  def transcript(items), do: items |> first_prompt() |> unfolded() |> fold_turns()
+  def item_id(conversation, entry),
+    do: "ev-#{conversation}-#{String.replace(to_string(entry), ~r/[^A-Za-z0-9_-]/, "-")}"
 
-  # The prompt a conversation starts with is the issue; what follows was sent by a human.
-  defp first_prompt(items) do
-    case Enum.find_index(items, &(&1.kind == "pi.user")) do
-      nil -> items
-      index -> List.update_at(items, index, &Map.put(&1, :first, true))
+  @doc """
+  What a transcript remembers while it is shown, to take messages as they come: the conversation and its role,
+  the first prompt (the issue for the head), the turn going on (its start and its answers so far), the entries it
+  shows, and the answers that went into a fold.
+  """
+  def transcript_state(conversation, role) do
+    %{
+      conversation: conversation,
+      role: role,
+      first: nil,
+      started: nil,
+      turn: [],
+      known: MapSet.new(),
+      folded: MapSet.new()
+    }
+  end
+
+  @doc """
+  The items a conversation's stored events show, in order, and the transcript state after them (see
+  `add_entry/4`).
+  """
+  def transcript(conversation, role, events) do
+    # The items by id, and their ids newest first: an insert or delete is then not a walk through every item.
+    {order, by_id, state} =
+      Enum.reduce(events, {[], %{}, transcript_state(conversation, role)}, fn
+        event, {order, by_id, state} ->
+          case add_entry(state, event.entry, event.kind, event.payload) do
+            {:ok, state, ops} ->
+              {order, by_id} = Enum.reduce(ops, {order, by_id}, &apply_op/2)
+              {order, by_id, state}
+
+            # A stored transcript has each message once, so nothing it holds was folded before.
+            :reload ->
+              {order, by_id, state}
+          end
+      end)
+
+    # An id inserted again after a delete went to the end, as it would have in a list: its latest place counts.
+    items = order |> Enum.uniq() |> Enum.reverse() |> Enum.flat_map(&List.wrap(by_id[&1]))
+    {items, state}
+  end
+
+  # An insert of a known id changes the item where it is; a new one (or one deleted before) goes at the end.
+  defp apply_op({:insert, item}, {order, by_id}) do
+    order = if Map.has_key?(by_id, item.id), do: order, else: [item.id | order]
+    {order, Map.put(by_id, item.id, item)}
+  end
+
+  defp apply_op({:delete, id}, {order, by_id}), do: {order, Map.delete(by_id, id)}
+
+  @doc """
+  Takes one entry of the conversation, new or changed: `{:ok, state, ops}` with the stream operations that show
+  it (`{:insert, item}` adds an item or changes it where it is, `{:delete, id}` takes one away), or `:reload` when
+  it changes an answer that already went into a fold (the transcript is then best read again).
+  """
+  def add_entry(state, entry, kind, payload) do
+    known? = MapSet.member?(state.known, entry)
+    state = %{state | known: MapSet.put(state.known, entry)}
+
+    cond do
+      MapSet.member?(state.folded, entry) ->
+        :reload
+
+      kind == "assistant" and Enum.any?(state.turn, &(&1["id"] == entry)) ->
+        turn = Enum.map(state.turn, &if(&1["id"] == entry, do: payload, else: &1))
+        fold(%{state | turn: turn}, payload, [{:insert, assistant_item(state, payload)}])
+
+      kind == "assistant" and known? ->
+        {:ok, state, [{:insert, assistant_item(state, payload)}]}
+
+      kind == "assistant" ->
+        state = %{state | turn: state.turn ++ [payload]}
+        fold(state, payload, [{:insert, assistant_item(state, payload)}])
+
+      known? ->
+        {:ok, state, List.wrap(other_item(state, entry, kind, payload)) |> inserts()}
+
+      kind == "user" and blank?(payload["text"]) ->
+        {:ok, state, []}
+
+      kind == "user" ->
+        first = state.first || entry
+        item = other_item(%{state | first: first}, entry, kind, payload)
+
+        {:ok, %{state | first: first, turn: [], started: get_in(payload, ["time", "created"])},
+         [{:insert, item}]}
+
+      kind == "idle" ->
+        {:ok, %{state | turn: [], started: nil},
+         inserts(List.wrap(other_item(state, entry, kind, payload)))}
+
+      true ->
+        {:ok, state, inserts(List.wrap(other_item(state, entry, kind, payload)))}
     end
   end
 
-  defp unfolded(items) do
-    results =
-      for %{kind: "pi.tool-result", payload: payload} <- items,
-          into: %{},
-          do: {result_call_id(payload), payload}
+  defp inserts(items), do: Enum.map(items, &{:insert, &1})
 
-    parts = Enum.flat_map(items, &parts/1)
-    called = parts |> Enum.flat_map(&call_ids/1) |> MapSet.new()
+  defp blank?(text), do: not is_binary(text) or String.trim(text) == ""
 
-    parts
-    |> Enum.reject(&(&1.kind == "pi.tool-result" and result_call_id(&1.payload) in called))
-    |> join_steps()
-    |> Enum.map(&put_results(&1, results))
-  end
+  # The answer that ends a turn folds the answers before it into one item, where the first of them was.
+  defp fold(state, message, ops) do
+    if final?(message) do
+      work = Enum.reject(state.turn, &(&1["id"] == message["id"]))
 
-  # Folds what the agent did on the way to an answer into one part of kind `work`, per turn: from what it was told
-  # to the text it stopped with. The answer stays; a turn without one, as while the agent works or after it was
-  # stopped, stays as it is. Returns the parts and the turn at the end, which may still get its answer: when it
-  # started and what it shows so far.
-  defp fold_turns(parts) do
-    {shown, turn} =
-      Enum.reduce(parts, {[], %{started: nil, parts: []}}, fn
-        %{kind: "pi.user"} = part, {shown, turn} ->
-          {[part | Enum.reverse(turn.parts, shown)], %{started: sent_at(part), parts: []}}
+      # A turn the agent started itself (as when its subagents wake it) starts with its first answer.
+      started = state.started || (work != [] && get_in(hd(work), ["time", "created"]))
+      state = %{state | turn: [], started: nil}
 
-        %{final: true} = part, {shown, turn} ->
-          {[part | Enum.reverse(work(turn, part), shown)], %{started: nil, parts: []}}
+      case work do
+        [] ->
+          {:ok, state, ops}
 
-        part, {shown, turn} ->
-          {shown, %{turn | parts: turn.parts ++ [part]}}
-      end)
+        [first | rest] ->
+          ended = get_in(message, ["time", "completed"]) || get_in(message, ["time", "created"])
+          ms = if is_number(started) and is_number(ended), do: max(ended - started, 0)
 
-    {Enum.reverse(shown) ++ turn.parts, turn}
-  end
-
-  @doc "What a turn shows once `answer` ends it: its parts as one, unless there is hardly anything to fold."
-  def work(%{parts: []}, _answer), do: []
-
-  def work(%{parts: [%{kind: kind}] = parts}, _answer) when kind != "response", do: parts
-
-  def work(%{parts: [first | _] = parts, started: started}, answer) do
-    ms = if started && answer.at, do: answer.at - started
-    [%{id: "#{first.id}-work", kind: "work", parts: parts, ms: ms}]
-  end
-
-  @doc "When the agent was told something, in milliseconds."
-  def sent_at(%{kind: "pi.user", payload: payload}), do: message(payload)["timestamp"]
-
-  @doc """
-  The parts an item shows as. Timed assistant messages keep their texts and steps together in a response
-  with a model-duration header. Older messages without timing fall apart into texts and groups of steps;
-  anything else is its own part.
-  """
-  def parts(%{kind: "pi.assistant", id: id, payload: payload} = item) do
-    message = message(payload)
-
-    parts =
-      (message["content"] || [])
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {block, index} -> part("#{id}-#{index}", block) end)
-      |> join_steps()
-
-    shown =
-      case stop_notice(message) do
-        nil -> answer(parts, message)
-        notice -> parts ++ [%{id: "#{id}-error", kind: "error", text: notice}]
-      end
-
-    # Nested calls need the conversation reference too, so their results remain inspectable.
-    shown = Enum.map(shown, &Map.put(&1, :context_entries, item[:context_entries] || []))
-
-    shown =
-      if valid_duration?(message["durationMs"]) do
-        final = match?(%{final: true}, List.last(shown))
-
-        [
-          %{
-            id: "#{id}-response",
-            kind: "response",
-            parts: shown,
-            ms: message["durationMs"],
-            model: message["model"] || "Model",
-            final: final,
-            at: message["timestamp"],
-            active: false
+          work_item = %{
+            id: item_id(state.conversation, first["id"]),
+            kind: "work",
+            messages: work,
+            ms: ms
           }
-        ]
-      else
-        shown
+
+          folded = Enum.reduce(work, state.folded, &MapSet.put(&2, &1["id"]))
+
+          {:ok, %{state | folded: folded},
+           Enum.map(rest, &{:delete, item_id(state.conversation, &1["id"])}) ++
+             [{:insert, work_item} | ops]}
       end
-
-    shown = if shown == [] and item[:context_entries] not in [nil, []], do: [item], else: shown
-    Enum.map(shown, &Map.put(&1, :context_entries, item[:context_entries] || []))
-  end
-
-  def parts(item), do: [item]
-
-  # The text a message stops with is the answer of its turn.
-  defp answer(parts, %{"stopReason" => "stop"} = message) do
-    case List.last(parts) do
-      %{kind: "text"} = text ->
-        List.replace_at(parts, -1, %{text | final: true, at: message["timestamp"]})
-
-      _ ->
-        parts
+    else
+      {:ok, state, ops}
     end
   end
 
-  defp answer(parts, _message), do: parts
+  @doc """
+  Whether an answer ends its turn: it stopped (not to call tools, not on an error) with text, and none of its
+  calls is still going.
+  """
+  def final?(%{"type" => "assistant", "finish" => "stop"} = message) do
+    content = message["content"] || []
 
-  # How a message that did not end well says so; the wording is pi's.
-  defp stop_notice(%{"stopReason" => "aborted"}), do: "Operation aborted"
+    is_nil(message["error"]) and
+      Enum.any?(content, &(&1["type"] == "text" and not blank?(&1["text"]))) and
+      not Enum.any?(content, &running_call?/1)
+  end
 
-  defp stop_notice(%{"stopReason" => "error"} = message),
-    do: "Error: #{message["errorMessage"] || "Unknown error"}"
+  def final?(_message), do: false
 
-  defp stop_notice(%{"stopReason" => "length"}), do: "Response was truncated before completion."
-  defp stop_notice(message), do: message["errorMessage"]
+  defp running_call?(%{"type" => "tool", "state" => %{"status" => status}}),
+    do: status in ["streaming", "running", "pending"]
 
-  defp part(id, %{"type" => "text", "text" => text}) when is_binary(text),
-    do:
-      if(String.trim(text) == "",
-        do: [],
-        else: [%{id: id, kind: "text", text: text, final: false, at: nil}]
-      )
+  defp running_call?(_part), do: false
 
-  defp part(id, %{"type" => "thinking", "thinking" => text}) when text not in [nil, ""],
-    do: [steps(id, %{type: :thinking, text: text})]
-
-  defp part(id, %{"type" => "toolCall"} = block) do
-    step = %{
-      type: :tool,
-      id: block["id"],
-      name: block["name"],
-      args: block["arguments"],
-      result: nil
+  defp assistant_item(state, message),
+    do: %{
+      id: item_id(state.conversation, message["id"]),
+      kind: "assistant",
+      message: message,
+      output: %{}
     }
 
-    [steps(id, step)]
+  defp other_item(state, entry, "user", payload) do
+    from =
+      cond do
+        state.role != "head" -> "head"
+        state.first == entry -> "issue"
+        true -> "you"
+      end
+
+    if blank?(payload["text"]),
+      do: nil,
+      else: %{
+        id: item_id(state.conversation, entry),
+        kind: "user",
+        text: payload["text"],
+        from: from
+      }
   end
 
-  defp part(_id, _block), do: []
+  defp other_item(state, entry, "idle", %{"outcome" => outcome} = payload)
+       when outcome in ["failed", "interrupted"],
+       do: %{id: item_id(state.conversation, entry), kind: "idle", message: payload}
 
-  # `active` is set on the group the agent is still adding to.
-  defp steps(id, step), do: %{id: id, kind: "steps", steps: [step], active: false}
+  defp other_item(state, entry, kind, payload)
+       when kind in ["compaction", "conductor.note"],
+       do: %{id: item_id(state.conversation, entry), kind: kind, message: payload}
 
-  defp join_steps(parts) do
-    parts
-    |> Enum.reduce([], fn
-      %{kind: "steps"} = part, [%{kind: "steps"} = last | rest] -> [add_steps(last, part) | rest]
-      part, joined -> [part | joined]
-    end)
-    |> Enum.reverse()
+  defp other_item(state, entry, "synthetic", %{"text" => text}) when is_binary(text) do
+    if blank?(text),
+      do: nil,
+      else: %{id: item_id(state.conversation, entry), kind: "synthetic", text: text}
   end
 
-  @doc "Adds the steps of one group to another."
-  def add_steps(group, %{kind: "steps", steps: steps} = part) do
-    group
-    |> Map.put(:steps, Enum.reduce(steps, group.steps, &add_step(&2, &1)))
-    |> Map.put(
-      :context_entries,
-      Enum.uniq((group[:context_entries] || []) ++ (part[:context_entries] || []))
-    )
-  end
+  defp other_item(_state, _entry, _kind, _payload), do: nil
 
-  # Thinking that goes on is one thought.
-  defp add_step(steps, %{type: :thinking, text: text} = step) do
-    case List.last(steps) do
-      %{type: :thinking} = last ->
-        List.replace_at(steps, -1, %{last | text: last.text <> "\n\n" <> text})
+  @doc "The ids of the tool calls of an answer."
+  def call_ids(%{"content" => content}) when is_list(content),
+    do: for(%{"type" => "tool", "id" => id} <- content, do: id)
 
-      _ ->
-        steps ++ [step]
-    end
-  end
+  def call_ids(_message), do: []
 
-  defp add_step(steps, step), do: steps ++ [step]
+  @doc "Whether an answer has a tool call that is still going."
+  def running?(%{"content" => content}) when is_list(content),
+    do: Enum.any?(content, &running_call?/1)
 
-  @doc "The ids of the tool calls in a group of steps."
-  def call_ids(%{kind: "steps", steps: steps}), do: for(%{type: :tool, id: id} <- steps, do: id)
-  def call_ids(%{kind: "response", parts: parts}), do: Enum.flat_map(parts, &call_ids/1)
-  def call_ids(_part), do: []
+  def running?(_message), do: false
 
-  @doc "The calls in a group of steps that have no result yet."
-  def open_calls(%{kind: "steps", steps: steps}),
-    do: for(%{type: :tool, id: id, result: nil} <- steps, do: id)
+  @doc "Whether an answer already shows a part of this type (`text` or `reasoning`) with something in it."
+  def has_part?(%{"content" => content}, type) when is_list(content),
+    do: Enum.any?(content, &(&1["type"] == type and not blank?(&1["text"])))
 
-  def open_calls(%{kind: "response", parts: parts}), do: Enum.flat_map(parts, &open_calls/1)
-  def open_calls(_part), do: []
+  def has_part?(_message, _type), do: false
 
-  @doc "The id of the tool call a tool result answers."
-  def result_call_id(payload), do: message(payload)["toolCallId"]
-
-  @doc "Puts a tool result onto its call in a group of steps."
-  def put_result(group, payload), do: put_results(group, %{result_call_id(payload) => payload})
-
-  defp put_results(%{kind: "steps"} = group, results) do
-    steps =
-      Enum.map(group.steps, fn
-        %{type: :tool, id: id} = step when is_map_key(results, id) ->
-          %{step | result: results[id]}
-
-        step ->
-          step
-      end)
-
-    refs = group[:context_entries] || []
-    conversation = Enum.find_value(refs, & &1.conversation)
-
-    results_refs =
-      if conversation,
-        do:
-          Enum.flat_map(
-            Map.values(Map.take(results, call_ids(group))),
-            &context_entry(conversation, &1)
-          ),
-        else: []
-
-    group |> Map.put(:steps, steps) |> Map.put(:context_entries, Enum.uniq(refs ++ results_refs))
-  end
-
-  defp put_results(%{kind: "response"} = response, results) do
-    parts = Enum.map(response.parts, &put_results(&1, results))
-    refs = Enum.flat_map(parts, &(&1[:context_entries] || []))
-
-    %{response | parts: parts}
-    |> Map.put(:context_entries, Enum.uniq((response[:context_entries] || []) ++ refs))
-  end
-
-  defp put_results(part, _results), do: part
+  # ─── Scroller ───────────────────────────────────────────────────────────
 
   attr :id, :string, required: true
 
@@ -494,21 +458,24 @@ defmodule ConductorWeb.RunComponents do
     """
   end
 
-  attr :from, :string, required: true, values: ~w(agent input)
+  # ─── Messages ───────────────────────────────────────────────────────────
+
+  attr :from, :string, required: true, values: ~w(agent issue you head)
   attr :text, :string, required: true
-  attr :first, :boolean, default: false, doc: "the prompt the conversation starts with: the issue"
 
   @doc """
-  A message of the conversation: a square badge, who it is from, and the text. What the agent was told (`input`)
-  is the issue for the first prompt and you for the later ones; what it says (`agent`) is the agent.
+  A message of the conversation: a square badge, who it is from, and the text. What the agent says is the agent's
+  (`agent`); what it was told is the issue (`issue`, the head's first prompt), you (`you`, later prompts), or the
+  head agent (`head`, what a subagent is told).
   """
   def chat_message(assigns) do
     assigns =
       assign(assigns,
         who:
-          case assigns do
-            %{from: "agent"} -> %{badge: "AG", label: "Agent", color: "bg-info text-info-content"}
-            %{first: true} -> %{badge: "IS", label: "Issue", color: "bg-muted text-fg-neutral"}
+          case assigns.from do
+            "agent" -> %{badge: "AG", label: "Agent", color: "bg-info text-info-content"}
+            "issue" -> %{badge: "IS", label: "Issue", color: "bg-muted text-fg-neutral"}
+            "head" -> %{badge: "HD", label: "Head agent", color: "bg-muted text-fg-neutral"}
             _ -> %{badge: "YOU", label: "You", color: "bg-muted text-fg-neutral"}
           end
       )
@@ -595,7 +562,7 @@ defmodule ConductorWeb.RunComponents do
   attr :streaming, :boolean, default: false
 
   @doc """
-  The agent's thinking. While it streams in, it shows as it comes, after a pulsing dot; once that is over it is a
+  The agent's reasoning. While it streams in, it shows as it comes, after a pulsing dot; once that is over it is a
   line that opens.
   """
   def reasoning(%{streaming: true} = assigns) do
@@ -626,6 +593,8 @@ defmodule ConductorWeb.RunComponents do
     """
   end
 
+  # ─── Tools ──────────────────────────────────────────────────────────────
+
   attr :id, :string, default: nil
   attr :name, :string, required: true
   attr :args, :any, default: nil
@@ -639,19 +608,19 @@ defmodule ConductorWeb.RunComponents do
   attr :done, :boolean, default: false, doc: "the tool has answered"
   attr :error, :boolean, default: false
 
-  attr :duration_ms, :any,
-    default: nil,
-    doc:
-      "from the tool's start to its result, as Pi records it: waiting for a human and reruns included"
+  attr :duration_ms, :any, default: nil, doc: "from the tool's start to its result"
 
   attr :exit_code, :integer,
     default: nil,
-    doc: "what a command that has ended exited with, see `exit_code/1`"
+    doc: "what a shell command that has ended exited with"
+
+  attr :body, :boolean, default: true, doc: "whether the inner block has something to show"
+  slot :inner_block, doc: "what the tool shows besides its output, as the list of a todo update"
 
   @doc """
-  A tool call, as a box. Its header says what is called on what, the way pi does, and at the far end how it went:
-  `running`, the exit code of a command, `done` or `failed`. Under it is what came out: the output, the diff of an
-  edit, the content of a file that was written.
+  A tool call, as a box. Its header says what is called on what, and at the far end how it went: `running`, the
+  exit code of a command, `done` or `failed`. Under it is what came out: the output, the diff of an edit, the
+  content of a file that was written.
   """
   def tool(assigns) do
     call = tool_call(assigns.name, assigns.args)
@@ -677,7 +646,7 @@ defmodule ConductorWeb.RunComponents do
     >
       <div class="flex h-[26px] min-w-0 items-center gap-1.5 px-2 text-xs">
         <.icon name={tool_icon(@name)} class="size-3 shrink-0 text-fg-secondary" />
-        <span data-tool-name class="shrink-0 font-mono">{@name}</span>
+        <span data-tool-name class="shrink-0 font-mono">{tool_label(@name)}</span>
         <span
           :if={@line != ""}
           data-tool-call
@@ -715,6 +684,9 @@ defmodule ConductorWeb.RunComponents do
         aria-label={"#{@name} tool call"}
         class={[tool_pre(), wrap()]}
       >{@call}</pre>
+      <div :if={@body and @inner_block != []} class="border-t border-muted px-2 py-1.5 text-xs">
+        {render_slot(@inner_block)}
+      </div>
       <pre
         :if={@written}
         tabindex="0"
@@ -766,51 +738,189 @@ defmodule ConductorWeb.RunComponents do
   defp tool_status(%{done: true}), do: %{state: "ok", text: "done", color: "text-chip-success-fg"}
   defp tool_status(_assigns), do: nil
 
-  @doc """
-  What the command of a `bash` tool result exited with: 0 when it went well, and N when pi failed it with
-  "Command exited with code N", which the result carries as a diagnostic. Nothing for a command that ended some
-  other way (a timeout, an abort) and for the result of any other tool.
-  """
-  def exit_code(nil), do: nil
+  defp tool_icon("shell"), do: "hero-command-line-micro"
+  defp tool_icon("read"), do: "hero-document-text-micro"
+  defp tool_icon(name) when name in ~w(glob grep), do: "hero-magnifying-glass-micro"
+  defp tool_icon(name) when name in ~w(edit write), do: "hero-pencil-square-micro"
+  defp tool_icon("subagent"), do: "hero-user-group-micro"
+  defp tool_icon("question"), do: "hero-chat-bubble-left-ellipsis-micro"
+  defp tool_icon("todowrite"), do: "hero-list-bullet-micro"
+  defp tool_icon("webfetch"), do: "hero-globe-alt-micro"
+  defp tool_icon("conductor_set_issue_status"), do: "hero-flag-micro"
+  defp tool_icon(_name), do: "hero-wrench-screwdriver-micro"
 
-  def exit_code(payload) do
-    message = message(payload)
+  defp tool_label("conductor_set_issue_status"), do: "issue status"
+  defp tool_label("todowrite"), do: "todos"
+  defp tool_label(name), do: name
 
-    cond do
-      message["toolName"] != "bash" -> nil
-      message["isError"] != true -> 0
-      true -> Enum.find_value(diagnostics(payload, message), &exited_with/1)
+  @doc "What a tool is called on, in one line: the command, the file and the lines read from it, and so on."
+  def tool_call("read", %{"path" => path} = args) do
+    case {args["offset"], args["limit"]} do
+      {nil, nil} -> path
+      {offset, nil} -> "#{path}:#{offset}-"
+      {offset, limit} -> "#{path}:#{offset || 1}-#{(offset || 1) + limit - 1}"
     end
   end
 
-  # The structured list of the entry or, without it, the block pi ends the content with for the model:
-  # "<harness>\n[error] Command exited with code 2\n</harness>". The output before it is the command's own.
-  defp diagnostics(payload, message) do
-    case payload["data"] do
-      %{"diagnostics" => [_ | _] = diagnostics} ->
-        for %{"message" => text} when is_binary(text) <- diagnostics, do: text
+  def tool_call(name, %{"pattern" => pattern} = args) when name in ~w(glob grep) do
+    where = args["path"] || args["include"]
+    if where, do: "#{pattern} in #{where}", else: pattern
+  end
+
+  def tool_call("conductor_set_issue_status", %{"number" => number, "status" => status}),
+    do: "##{number} → #{status}"
+
+  def tool_call("subagent", args) when is_map(args) do
+    [args["agent"], args["description"]] |> Enum.reject(&blank?/1) |> Enum.join(": ")
+  end
+
+  def tool_call("todowrite", %{"todos" => todos}) when is_list(todos),
+    do: count(length(todos), "item")
+
+  def tool_call("question", %{"questions" => [%{"question" => question} | _]}), do: question
+  def tool_call(_name, %{"command" => command}) when is_binary(command), do: command
+  def tool_call(_name, %{"path" => path}) when is_binary(path), do: path
+  def tool_call(_name, %{"url" => url}) when is_binary(url), do: url
+  def tool_call(_name, args) when is_map(args) and args != %{}, do: JSON.encode!(args)
+  def tool_call(_name, _args), do: ""
+
+  attr :part, :map,
+    required: true,
+    doc: "a `tool` part of an answer: `id`, `name`, `state`, `time`"
+
+  attr :output, :string, default: nil, doc: "what a running shell command has put out so far"
+
+  @doc "A tool call of an answer, with its result: the box of `tool/1`, as each tool is best shown."
+  def tool_part(assigns) do
+    %{"name" => name} = part = assigns.part
+    state = part["state"] || %{}
+    status = state["status"]
+    args = if is_map(state["input"]), do: state["input"], else: %{}
+    result = Conductor.Text.printable(Feed.text(state["content"]))
+    error = get_in(state, ["error", "message"])
+    exit_code = if name == "shell" and status == "completed", do: shell_exit(state)
+
+    # A running command shows what it put out last; a result shows from its start.
+    output =
+      cond do
+        status in ["streaming", "running", "pending"] ->
+          assigns.output |> Conductor.Text.printable() |> tail_text(@output_max)
+
+        error ->
+          truncate(Enum.join(Enum.reject([result, error], &blank?/1), "\n"), @output_max)
+
+        true ->
+          truncate(result, @output_max)
+      end
+
+    assigns =
+      assign(assigns,
+        name: name,
+        args: args,
+        output: output,
+        diff: if(name == "edit" and status == "completed", do: edit_diff(args)),
+        streaming: status in ["streaming", "running", "pending"],
+        done: status == "completed",
+        error: status == "error" or (is_integer(exit_code) and exit_code != 0),
+        exit_code: exit_code,
+        duration: tool_duration(part["time"]),
+        todos: if(name == "todowrite", do: List.wrap(args["todos"]))
+      )
+
+    assigns = assign(assigns, body?: assigns.todos not in [nil, []] or name == "subagent")
+
+    ~H"""
+    <.tool
+      id={"tool-#{@part["id"]}"}
+      name={@name}
+      args={@args}
+      output={if(@name in ["todowrite", "subagent"] and @done, do: "", else: @output)}
+      diff={@diff}
+      streaming={@streaming}
+      done={@done}
+      error={@error}
+      exit_code={@exit_code}
+      duration_ms={@duration}
+      body={@body?}
+    >
+      <ul :if={@todos not in [nil, []]} data-todos class="space-y-0.5">
+        <li :for={todo <- @todos} data-todo={todo["status"]} class="flex items-start gap-1.5">
+          <.icon
+            name={todo_icon(todo["status"])}
+            class={["mt-px size-3.5 shrink-0", todo_color(todo["status"])]}
+          />
+          <span class={[todo["status"] == "completed" && "text-fg-secondary line-through"]}>
+            {todo["content"]}
+          </span>
+        </li>
+      </ul>
+      <div :if={@name == "subagent"} data-subagent class="space-y-1">
+        <div
+          :if={@args["prompt"]}
+          class="max-h-40 overflow-y-auto whitespace-pre-wrap text-fg-secondary"
+        >
+          {@args["prompt"]}
+        </div>
+        <div
+          :if={@done and @output != ""}
+          class="prose prose-sm max-w-none border-t border-muted pt-1 text-xs"
+        >
+          {markdown(@output)}
+        </div>
+      </div>
+    </.tool>
+    """
+  end
+
+  defp todo_icon("completed"), do: "hero-check-circle-micro"
+  defp todo_icon("in_progress"), do: "hero-arrow-path-micro"
+  defp todo_icon("cancelled"), do: "hero-x-circle-micro"
+  defp todo_icon(_status), do: "hero-stop-circle-micro"
+
+  defp todo_color("completed"), do: "text-chip-success-fg"
+  defp todo_color("in_progress"), do: "text-chip-info-fg"
+  defp todo_color(_status), do: "text-fg-tertiary"
+
+  # A shell command's exit status: from its metadata, or from the "Exit code: N" line that ends its result.
+  defp shell_exit(state) do
+    case get_in(state, ["metadata", "exit"]) do
+      code when is_integer(code) ->
+        code
 
       _ ->
-        with content when is_list(content) <- message["content"],
-             %{"type" => "text", "text" => "<harness>\n" <> block} <- List.last(content) do
-          for line <- String.split(block, "\n"), do: String.replace(line, ~r/^\[\w+\] /, "")
-        else
-          _ -> []
+        case Regex.run(~r/(?:\A|\n)Exit code: (-?\d+)\s*\z/, Feed.text(state["content"])) do
+          [_, code] -> String.to_integer(code)
+          nil -> 0
         end
     end
   end
 
-  defp exited_with(text) do
-    case Regex.run(~r/\ACommand exited with code (-?\d+)\z/, text) do
-      [_, code] -> String.to_integer(code)
-      nil -> nil
-    end
+  @doc "What an edit changed, as a diff of the text it replaced and the text it put in its place."
+  def edit_diff(%{"oldString" => old, "newString" => new} = args)
+      when is_binary(old) and is_binary(new) do
+    lines =
+      String.split(old, "\n")
+      |> List.myers_difference(String.split(new, "\n"))
+      |> Enum.flat_map(fn
+        {:eq, lines} -> Enum.map(lines, &(" " <> &1))
+        {:del, lines} -> Enum.map(lines, &("-" <> &1))
+        {:ins, lines} -> Enum.map(lines, &("+" <> &1))
+      end)
+
+    header = if args["path"], do: ["--- #{args["path"]}", "+++ #{args["path"]}"], else: []
+    truncate(Enum.join(header ++ lines, "\n"), @output_max)
   end
 
-  defp tool_icon("bash"), do: "hero-command-line-micro"
-  defp tool_icon("read"), do: "hero-document-text-micro"
-  defp tool_icon(name) when name in ~w(edit write), do: "hero-pencil-square-micro"
-  defp tool_icon(_name), do: "hero-wrench-screwdriver-micro"
+  def edit_diff(_args), do: nil
+
+  defp tool_duration(%{"completed" => completed} = time) when is_number(completed) do
+    start = time["ran"] || time["created"]
+    if is_number(start), do: max(completed - start, 0)
+  end
+
+  defp tool_duration(_time), do: nil
+
+  # ─── Prompt ─────────────────────────────────────────────────────────────
 
   attr :id, :string, required: true
   attr :placeholder, :string, default: nil
@@ -926,158 +1036,217 @@ defmodule ConductorWeb.RunComponents do
     """
   end
 
-  defp response_steps(%{kind: "steps", steps: steps}), do: steps
-
-  defp response_steps(%{kind: "response", parts: parts}),
-    do: Enum.flat_map(parts, &response_steps/1)
-
-  defp response_steps(_), do: []
+  # ─── Transcript items ───────────────────────────────────────────────────
 
   attr :item, :map, required: true
 
-  attr :nested, :boolean, default: false
+  @doc "One item of a transcript, as `transcript/3` and `add_entry/4` make them."
+  def transcript_item(%{item: %{kind: "user"}} = assigns) do
+    ~H"""
+    <.chat_message from={@item.from} text={@item.text} />
+    """
+  end
+
+  def transcript_item(%{item: %{kind: "assistant"}} = assigns) do
+    ~H"""
+    <.answer id={@item.id} message={@item.message} output={@item[:output] || %{}} />
+    """
+  end
+
+  # The answers that led up to the turn's last one: one closed line that says what was done in them.
+  def transcript_item(%{item: %{kind: "work"}} = assigns) do
+    calls = Enum.flat_map(assigns.item.messages, &tool_parts/1)
+    thought? = Enum.any?(assigns.item.messages, &has_part?(&1, "reasoning"))
+    assigns = assign(assigns, text: summary(thought?, calls), note: failed(calls))
+
+    ~H"""
+    <.row text={@text} note={@note} meta={@item.ms && duration(@item.ms)}>
+      <div data-work class="space-y-1.5">
+        <.answer
+          :for={message <- @item.messages}
+          id={item_id("w", message["id"])}
+          message={message}
+          output={%{}}
+        />
+      </div>
+    </.row>
+    """
+  end
+
+  def transcript_item(%{item: %{kind: "idle"}} = assigns) do
+    ~H"""
+    <div
+      data-idle={@item.message["outcome"]}
+      class={[
+        "divider m-0 h-auto gap-2 text-[11px] before:h-px before:bg-base-300 after:h-px after:bg-base-300",
+        if(@item.message["outcome"] == "failed",
+          do: "text-chip-error-fg",
+          else: "text-fg-tertiary"
+        )
+      ]}
+    >
+      <span class="min-w-0 truncate" title={get_in(@item.message, ["error", "message"])}>
+        {idle_text(@item.message)}
+      </span>
+    </div>
+    """
+  end
+
+  def transcript_item(%{item: %{kind: "compaction"}} = assigns) do
+    ~H"""
+    <div data-compaction={@item.message["status"]}>
+      <.rule
+        :if={@item.message["status"] != "completed" or blank?(@item.message["summary"])}
+        text={compaction_text(@item.message)}
+      />
+      <details :if={@item.message["status"] == "completed" and !blank?(@item.message["summary"])}>
+        <summary class="cursor-pointer list-none rounded-field transition-colors hover:text-base-content [&::-webkit-details-marker]:hidden">
+          <.rule text={compaction_text(@item.message)} />
+        </summary>
+        <div class="prose prose-sm mt-1.5 max-h-96 max-w-none overflow-y-auto rounded-field border border-base-300 p-2 text-xs text-fg-secondary">
+          {markdown(@item.message["summary"])}
+        </div>
+      </details>
+    </div>
+    """
+  end
+
+  def transcript_item(%{item: %{kind: "synthetic"}} = assigns) do
+    ~H"""
+    <div
+      data-synthetic
+      class="prose prose-sm max-w-none ps-8 text-xs italic leading-[1.45] text-fg-tertiary"
+    >
+      {markdown(@item.text)}
+    </div>
+    """
+  end
+
+  # A note says what Conductor did; what it has to show for it (as the output of the setup) opens under the line.
+  def transcript_item(%{item: %{kind: "conductor.note"}} = assigns) do
+    ~H"""
+    <.rule :if={@item.message["text"] in [nil, ""]} text={@item.message["title"]} />
+    <details :if={@item.message["text"] not in [nil, ""]} data-note>
+      <summary class="cursor-pointer list-none rounded-field transition-colors hover:text-base-content [&::-webkit-details-marker]:hidden">
+        <.rule text={@item.message["title"]} />
+      </summary>
+      <pre
+        tabindex="0"
+        role="group"
+        aria-label={@item.message["title"]}
+        class={[tool_pre(), wrap(), "mt-1.5 max-h-96! rounded-field border border-base-300!"]}
+      >{truncate(@item.message["text"], 8000)}</pre>
+    </details>
+    """
+  end
 
   def transcript_item(assigns) do
     ~H"""
-    <.transcript_body item={@item} nested={@nested} />
+    <div class="text-[11px] text-fg-tertiary">{@item.kind}</div>
     """
   end
 
-  defp transcript_body(%{item: %{kind: "pi.user"}} = assigns) do
-    ~H"""
-    <.chat_message from="input" text={message_text(@item.payload)} first={@item[:first] == true} />
-    """
-  end
+  attr :id, :string, required: true
+  attr :message, :map, required: true
+  attr :output, :map, default: %{}, doc: "what running shell commands put out, by call id"
 
-  defp transcript_body(%{item: %{kind: "text"}} = assigns) do
-    ~H"""
-    <.chat_message from="agent" text={@item.text} />
-    """
-  end
+  # An answer of the agent: which model gave it and how long it took, then its parts in order (text, reasoning,
+  # tool calls with their results), and how it went wrong if it did.
+  defp answer(assigns) do
+    message = assigns.message
+    created = get_in(message, ["time", "created"])
+    completed = get_in(message, ["time", "completed"])
 
-  defp transcript_body(%{item: %{kind: "response"}} = assigns) do
+    assigns =
+      assign(assigns,
+        ms: if(is_number(created) and is_number(completed), do: max(completed - created, 0)),
+        model: Conductor.Runs.message_model(message),
+        parts: Enum.with_index(message["content"] || []),
+        notice: answer_notice(message)
+      )
+
     ~H"""
     <section data-model-response class="space-y-1.5">
       <header
-        id={String.replace_suffix(@item.id, "-response", "-timing")}
+        :if={@ms}
+        id={"#{@id}-timing"}
         data-model-duration
-        title="Recorded model response time (not tool execution time)"
+        title="Model response time (not tool execution time)"
         class="px-1 py-1 text-[11px] tabular-nums text-fg-tertiary"
       >
-        {@item.model} · {execution_duration(@item.ms)}
+        {if(@model, do: @model["id"], else: "Model")}<span :if={@model && @model["variant"]}> ({@model[
+          "variant"
+        ]})</span>
+        · {execution_duration(@ms)}
       </header>
       <div data-response-content class="space-y-1.5">
-        <.transcript_body
-          :for={part <- @item.parts}
-          item={if part.kind == "steps", do: %{part | active: @item.active}, else: part}
-          nested
-        />
+        <%= for {part, index} <- @parts do %>
+          <%= case part["type"] do %>
+            <% "text" -> %>
+              <.chat_message :if={!blank?(part["text"])} from="agent" text={part["text"]} />
+            <% "reasoning" -> %>
+              <.reasoning
+                :if={!blank?(part["text"])}
+                id={"#{@id}-reasoning-#{index}"}
+                text={part["text"]}
+              />
+            <% "tool" -> %>
+              <.tool_part part={part} output={@output[part["id"]]} />
+            <% _other -> %>
+          <% end %>
+        <% end %>
+        <div
+          :if={@message["retry"] && !get_in(@message, ["time", "completed"])}
+          id={"#{@id}-retry"}
+          data-retry
+          class="flex items-center gap-1.5 text-xs text-chip-warning-fg"
+        >
+          <.icon name="hero-arrow-path-micro" class="size-3.5 shrink-0" />
+          <span class="min-w-0 break-words">{retry_text(@message["retry"])}</span>
+        </div>
+        <div
+          :if={@notice}
+          data-error
+          class="whitespace-pre-wrap break-words text-xs text-chip-error-fg"
+        >
+          {@notice}
+        </div>
       </div>
     </section>
     """
   end
 
-  # An enclosing work group or response already provides the grouping.
-  defp transcript_body(%{item: %{kind: "steps"}, nested: true} = assigns) do
-    ~H"""
-    <div data-steps class="space-y-1.5">
-      <.step :for={step <- @item.steps} step={step} active={@item.active} />
-    </div>
-    """
+  defp answer_notice(%{"error" => %{} = error}),
+    do: "Error: #{error["message"] || error["type"] || "Unknown error"}"
+
+  defp answer_notice(%{"finish" => "length"}), do: "Response was truncated before completion."
+  defp answer_notice(_message), do: nil
+
+  defp retry_text(retry) do
+    error =
+      case retry["error"] do
+        %{"message" => message} -> message
+        message when is_binary(message) -> message
+        _ -> nil
+      end
+
+    ["Retrying", retry["attempt"] && "(attempt #{retry["attempt"]})", error && "after: #{error}"]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(" ")
   end
 
-  # A single step needs no group around it.
-  defp transcript_body(%{item: %{kind: "steps", steps: [step]}} = assigns) do
-    assigns = assign(assigns, :step, step)
+  defp idle_text(%{"outcome" => "failed"} = message),
+    do: "failed · " <> (get_in(message, ["error", "message"]) || "the agent stopped on an error")
 
-    ~H"""
-    <.step step={@step} active={@item.active} />
-    """
-  end
+  defp idle_text(_message), do: "stopped"
 
-  # The group says what was done in it, or what is being done while the agent is at work there; it stays closed.
-  defp transcript_body(%{item: %{kind: "steps"}} = assigns) do
-    %{steps: steps, active: active} = assigns.item
-    running = active && Enum.find(Enum.reverse(steps), &(&1.type == :tool and &1.result == nil))
+  defp compaction_text(%{"status" => "running"}), do: "compacting context…"
 
-    assigns =
-      assign(assigns,
-        text: if(active, do: activity(running), else: summary(steps)),
-        suffix: running && tool_call(running.name, running.args),
-        note: failed(steps)
-      )
+  defp compaction_text(%{"status" => "failed"} = message),
+    do:
+      "context compaction failed · " <> (get_in(message, ["error", "message"]) || "unknown error")
 
-    ~H"""
-    <.row text={@text} suffix={@suffix || nil} note={@note} streaming={@item.active}>
-      <div data-steps class="space-y-1.5">
-        <.step :for={step <- @item.steps} step={step} active={@item.active} />
-      </div>
-    </.row>
-    """
-  end
-
-  defp transcript_body(%{item: %{kind: "work"}} = assigns) do
-    steps = Enum.flat_map(assigns.item.parts, &response_steps/1)
-    assigns = assign(assigns, text: summary(steps), note: failed(steps))
-
-    ~H"""
-    <.row text={@text} note={@note} meta={@item.ms && duration(@item.ms)}>
-      <div data-work class="space-y-1.5">
-        <.transcript_item :for={part <- @item.parts} item={part} nested />
-      </div>
-    </.row>
-    """
-  end
-
-  defp transcript_body(%{item: %{kind: "error"}} = assigns) do
-    ~H"""
-    <div data-error class="text-xs text-chip-error-fg">{@item.text}</div>
-    """
-  end
-
-  defp transcript_body(%{item: %{kind: "pi.tool-result"}} = assigns) do
-    ~H"""
-    <.tool
-      id={"#{@item.id}-tool-result"}
-      name={"#{message(@item.payload)["toolName"]} result"}
-      output={result_text(@item.payload)}
-      error={result_error?(@item.payload)}
-      exit_code={exit_code(@item.payload)}
-      duration_ms={message(@item.payload)["durationMs"]}
-      done
-    />
-    """
-  end
-
-  # A note says what Conductor did; what it has to show for it (as the output of the setup) opens under the line.
-  defp transcript_body(%{item: %{kind: "conductor.note"}} = assigns) do
-    ~H"""
-    <.rule :if={@item.payload["text"] in [nil, ""]} text={@item.payload["title"]} />
-    <details :if={@item.payload["text"] not in [nil, ""]} data-note>
-      <summary class="cursor-pointer list-none rounded-field transition-colors hover:text-base-content [&::-webkit-details-marker]:hidden">
-        <.rule text={@item.payload["title"]} />
-      </summary>
-      <pre
-        tabindex="0"
-        role="group"
-        aria-label={@item.payload["title"]}
-        class={[tool_pre(), wrap(), "mt-1.5 max-h-96! rounded-field border border-base-300!"]}
-      >{truncate(@item.payload["text"], 8000)}</pre>
-    </details>
-    """
-  end
-
-  defp transcript_body(%{item: %{kind: "pi.compaction"}} = assigns) do
-    ~H"""
-    <.rule text="context compacted" />
-    """
-  end
-
-  defp transcript_body(assigns) do
-    ~H"""
-    <div class="text-[11px] text-fg-tertiary">{@item.kind}</div>
-    """
-  end
+  defp compaction_text(_message), do: "context compacted"
 
   attr :text, :string, required: true
 
@@ -1093,41 +1262,24 @@ defmodule ConductorWeb.RunComponents do
     """
   end
 
-  attr :step, :map, required: true
+  defp tool_parts(%{"content" => content}) when is_list(content),
+    do: Enum.filter(content, &(&1["type"] == "tool"))
 
-  attr :active, :boolean,
-    default: false,
-    doc: "the agent is at work here: a call without a result is running"
+  defp tool_parts(_message), do: []
 
-  defp step(%{step: %{type: :thinking}} = assigns) do
-    ~H"""
-    <.reasoning text={@step.text} />
-    """
-  end
-
-  defp step(%{step: %{type: :tool}} = assigns) do
-    ~H"""
-    <.tool
-      id={"tool-#{@step.id}"}
-      name={@step.name}
-      args={@step.args}
-      output={result_text(@step.result)}
-      diff={@step.result && message(@step.result)["details"]["diff"]}
-      error={result_error?(@step.result)}
-      exit_code={exit_code(@step.result)}
-      duration_ms={@step.result && message(@step.result)["durationMs"]}
-      done={@step.result != nil}
-      streaming={@active and @step.result == nil}
-    />
-    """
-  end
-
-  defp failed(steps) do
-    case Enum.count(steps, &(&1.type == :tool and result_error?(&1.result))) do
+  defp failed(calls) do
+    case Enum.count(calls, &failed_call?/1) do
       0 -> nil
       count -> "#{count} failed"
     end
   end
+
+  defp failed_call?(%{"state" => %{"status" => "error"}}), do: true
+
+  defp failed_call?(%{"name" => "shell", "state" => %{"status" => "completed"} = state}),
+    do: shell_exit(state) != 0
+
+  defp failed_call?(_call), do: false
 
   defp valid_duration?(ms), do: is_number(ms) and ms >= 0
 
@@ -1139,14 +1291,14 @@ defmodule ConductorWeb.RunComponents do
   defp duration(ms) when ms < 3_600_000, do: "#{div(ms, 60_000)}m #{rem(div(ms, 1000), 60)}s"
   defp duration(ms), do: "#{div(ms, 3_600_000)}h #{rem(div(ms, 60_000), 60)}m"
 
-  # What was done in a group of steps, in the order it was first done: "Thought, read 4 files, ran 2 commands".
-  defp summary(steps) do
-    thought = if Enum.any?(steps, &(&1.type == :thinking)), do: ["thought"], else: []
-    tools = for %{type: :tool} = step <- steps, do: {done(step.name), step}
+  # What was done in a turn, in the order it was first done: "Thought, read 4 files, ran 2 commands".
+  defp summary(thought?, calls) do
+    thought = if thought?, do: ["thought"], else: []
+    tools = for call <- calls, do: {done(call["name"]), call}
 
     done =
       for kind <- tools |> Enum.map(&elem(&1, 0)) |> Enum.uniq() do
-        counted(kind, for({^kind, step} <- tools, do: step))
+        counted(kind, for({^kind, call} <- tools, do: call))
       end
 
     case thought ++ done do
@@ -1155,54 +1307,42 @@ defmodule ConductorWeb.RunComponents do
     end
   end
 
-  defp done("bash"), do: :ran
+  defp done("shell"), do: :ran
   defp done("read"), do: :read
   defp done(name) when name in ~w(edit write), do: :edited
-  defp done("set_issue_status"), do: :status
-  defp done("run_subagents"), do: :subagents
+  defp done(name) when name in ~w(glob grep), do: :searched
+  defp done("conductor_set_issue_status"), do: :status
+  defp done("subagent"), do: :subagents
+  defp done("question"), do: :asked
+  defp done("todowrite"), do: :todos
+  defp done("webfetch"), do: :fetched
   defp done(_name), do: :used
 
-  defp counted(:ran, steps), do: "ran #{count(length(steps), "command")}"
-  defp counted(:read, steps), do: "read #{count(files(steps), "file")}"
-  defp counted(:edited, steps), do: "edited #{count(files(steps), "file")}"
-  defp counted(:status, _steps), do: "updated the issue status"
-  defp counted(:subagents, _steps), do: "ran subagents"
-  defp counted(:used, steps), do: "used #{count(length(steps), "tool")}"
+  defp counted(:ran, calls), do: "ran #{count(length(calls), "command")}"
+  defp counted(:read, calls), do: "read #{count(files(calls), "file")}"
+  defp counted(:edited, calls), do: "edited #{count(files(calls), "file")}"
+  defp counted(:searched, calls), do: "searched #{count(length(calls), "time")}"
+  defp counted(:status, _calls), do: "updated the issue status"
+  defp counted(:subagents, calls), do: "started #{count(length(calls), "subagent")}"
+  defp counted(:asked, _calls), do: "asked a question"
+  defp counted(:todos, _calls), do: "updated the todo list"
+  defp counted(:fetched, calls), do: "fetched #{count(length(calls), "page")}"
+  defp counted(:used, calls), do: "used #{count(length(calls), "tool")}"
 
   # A file that was read twice is one file.
-  defp files(steps) do
-    steps
-    |> Enum.uniq_by(fn step -> (is_map(step.args) && step.args["path"]) || step.id end)
+  defp files(calls) do
+    calls
+    |> Enum.uniq_by(fn call ->
+      case get_in(call, ["state", "input"]) do
+        %{"path" => path} -> path
+        _ -> call["id"]
+      end
+    end)
     |> length()
   end
 
   defp count(1, noun), do: "1 #{noun}"
   defp count(number, noun), do: "#{number} #{noun}s"
-
-  defp activity(%{name: "bash"}), do: "Running commands"
-  defp activity(%{name: "read"}), do: "Reading files"
-  defp activity(%{name: name}) when name in ~w(edit write), do: "Editing files"
-  defp activity(%{name: "set_issue_status"}), do: "Updating the issue status"
-  defp activity(%{name: "run_subagents"}), do: "Running subagents"
-  defp activity(%{name: name}), do: "Using #{name}"
-  defp activity(_none), do: "Working"
-
-  defp result_text(nil), do: ""
-  defp result_text(payload), do: truncate(message_text(payload), 8000)
-
-  defp result_error?(nil), do: false
-  defp result_error?(payload), do: message(payload)["isError"] == true
-
-  @doc """
-  Whether the agent is at work after this item: it was just told something, a tool it called answered, or it
-  stopped to call one.
-  """
-  def awaiting?(%{kind: kind}) when kind in ~w(pi.user pi.tool-result), do: true
-
-  def awaiting?(%{kind: "pi.assistant", payload: payload}),
-    do: message(payload)["stopReason"] == "toolUse"
-
-  def awaiting?(_item), do: false
 
   # Markdown as HTML that is safe to show: the text comes from issues and from the agent, so HTML in it is shown as
   # text and what is left is sanitized. A line break in the text stays a line break.
@@ -1232,51 +1372,13 @@ defmodule ConductorWeb.RunComponents do
     Phoenix.HTML.raw("<p>" <> String.replace(html, "\n", "<br>\n") <> "</p>")
   end
 
-  defp message(payload), do: List.first(payload["model"] || []) || %{}
-
-  @doc "The plain text of an entry's message: a string, or the text parts of its content."
-  def message_text(payload) do
-    case message(payload)["content"] do
-      text when is_binary(text) ->
-        text
-
-      parts when is_list(parts) ->
-        parts |> Enum.filter(&(&1["type"] == "text")) |> Enum.map_join("\n", & &1["text"])
-
-      _ ->
-        ""
-    end
-  end
-
-  @doc "The tool calls an entry's message makes, as content parts."
-  def message_calls(payload) do
-    case message(payload)["content"] do
-      parts when is_list(parts) -> Enum.filter(parts, &(&1["type"] == "toolCall"))
-      _ -> []
-    end
-  end
-
-  @doc "What a tool is called on, in one line: the command, the file and the lines read from it, and so on."
-  def tool_call("read", %{"path" => path} = args) do
-    case {args["offset"], args["limit"]} do
-      {nil, nil} -> path
-      {offset, nil} -> "#{path}:#{offset}-"
-      {offset, limit} -> "#{path}:#{offset || 1}-#{(offset || 1) + limit - 1}"
-    end
-  end
-
-  def tool_call("set_issue_status", %{"number" => number, "status" => status}),
-    do: "##{number} → #{status}"
-
-  def tool_call("run_subagents", %{"tasks" => tasks}) when is_list(tasks),
-    do: "#{length(tasks)} #{if length(tasks) == 1, do: "task", else: "tasks"}"
-
-  def tool_call(_name, %{"command" => command}), do: command
-  def tool_call(_name, %{"path" => path}), do: path
-  def tool_call(_name, args) when is_map(args) and args != %{}, do: JSON.encode!(args)
-  def tool_call(_name, _args), do: ""
-
+  @doc "The start of a text, at most `max` bytes of it and only whole characters, marked when there was more."
   def truncate(nil, _), do: ""
   def truncate(text, max) when byte_size(text) <= max, do: text
-  def truncate(text, max), do: binary_part(text, 0, max) <> "\n… (truncated)"
+  def truncate(text, max), do: Conductor.Text.first_bytes(text, max) <> "\n… (truncated)"
+
+  @doc "The end of a text, as output that is still coming in shows: its last `max` bytes, from a whole character."
+  def tail_text(nil, _), do: ""
+  def tail_text(text, max) when byte_size(text) <= max, do: text
+  def tail_text(text, max), do: "… (truncated)\n" <> Conductor.Text.last_bytes(text, max)
 end

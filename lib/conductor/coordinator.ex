@@ -4,19 +4,20 @@ defmodule Conductor.Coordinator do
 
   The database is the queue: `picked_up` runs wait for a slot, the highest priority first, and `provisioning`, `running` and `handing_off` runs
   hold one (a run waiting for a human does not). Provisioning and hand-off run as tasks under `Conductor.Jobs`; both
-  are idempotent, so on start the Coordinator reconciles the database with the runner (`sync`) and simply re-runs
-  whatever was interrupted.
+  are idempotent, so on start the Coordinator reconciles the database with the runner (`Runner.runs/0`) and simply
+  re-runs whatever was interrupted.
   """
   use GenServer
   require Logger
-  alias Conductor.{Config, GitHub, Prompt, Runner, Runs, Workspace}
+  alias Conductor.{Config, GitHub, Prompt, Runs, Workspace}
+  alias Conductor.OpenCode.Runner
   alias Conductor.Runs.Run
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @doc "Queues a new run for an issue, unless one is already open."
   def enqueue(project, issue_key, snapshot),
-    do: GenServer.call(__MODULE__, {:enqueue, project, issue_key, snapshot})
+    do: call({:enqueue, project, issue_key, snapshot})
 
   @doc "Queues the next attempt of a failed run's issue, with a fresh issue snapshot when GitHub answers."
   def retry(run_id) do
@@ -29,18 +30,27 @@ defmodule Conductor.Coordinator do
           {:error, _} -> run.issue_snapshot
         end
 
-      GenServer.call(__MODULE__, {:retry, run_id, snapshot})
+      call({:retry, run_id, snapshot})
     else
       {:error, if(Run.terminal?(run), do: :not_retryable, else: :still_open)}
     end
   end
 
-  def abort(run_id), do: GenServer.call(__MODULE__, {:abort, run_id}, 30_000)
+  def abort(run_id), do: call({:abort, run_id}, 30_000)
 
-  def answer(run_id, qid, text) do
+  @doc """
+  Answers a question: for an opencode form, a reply with a value per field key (`%{"q0" => "Grace"}`); for
+  Conductor's own question (the agent ended without a verdict), text.
+  """
+  def answer(run_id, qid, answer) do
     with %{answered_at: nil} = question <-
            Runs.get_question(run_id, qid) || {:error, :unknown_question},
-         {:ok, _} <- Runner.call(%{type: "answer", run_id: run_id, qid: qid, text: text}) do
+         :ok <- Runner.answer(run_id, qid, answer) do
+      text =
+        if is_map(answer),
+          do: Conductor.OpenCode.Feed.reply_text(question.form, answer),
+          else: answer
+
       Runs.answer_question(question, text)
     else
       %{answered_at: _} -> {:error, :already_answered}
@@ -50,13 +60,20 @@ defmodule Conductor.Coordinator do
 
   @doc """
   Messages a running head agent, or resumes an in-review run in its original conversation after checking its PR.
-  Running agents read messages after their tools. Returns the runner's submission id.
+  Running agents read messages after their tools. Returns the id of the opencode message.
   """
   def message(run_id, text),
-    do: GenServer.call(__MODULE__, {:message, run_id, text}, 60_000)
+    do: call({:message, run_id, text}, 60_000)
 
   @doc "Checks a review PR and marks its run done only when GitHub confirms a merge."
-  def sync_review(run_id), do: GenServer.call(__MODULE__, {:sync_review, run_id}, 60_000)
+  def sync_review(run_id), do: call({:sync_review, run_id}, 60_000)
+
+  # The pages are served while the Coordinator starts (after opencode) or restarts with it.
+  defp call(message, timeout \\ 5_000) do
+    GenServer.call(__MODULE__, message, timeout)
+  catch
+    :exit, {:noproc, _} -> {:error, "Conductor is still starting; try again in a moment."}
+  end
 
   def pump, do: GenServer.cast(__MODULE__, :pump)
 
@@ -67,10 +84,13 @@ defmodule Conductor.Coordinator do
 
   @impl true
   def handle_continue(:reconcile, state) do
+    # The runner goes on while the runs are reconciled: what it answers is as of this time.
+    asked_at = DateTime.utc_now(:second)
+
     known =
-      case Runner.call(%{type: "sync"}) do
-        {:ok, %{"runs" => runs}} ->
-          Map.new(runs, &{&1["run_id"], &1})
+      case Runner.runs() do
+        %{} = runs ->
+          Map.new(runs, fn {run_id, run} -> {run_id, Map.put(run, :asked_at, asked_at)} end)
 
         error ->
           Logger.error("coordinator: runner sync failed: #{inspect(error)}")
@@ -140,9 +160,13 @@ defmodule Conductor.Coordinator do
 
         status when status in ~w(running waiting_for_input)a ->
           # The runner settles the run as failed; the hand-off then marks it so.
-          with {:error, reason} <- Runner.call(%{type: "abort", run_id: run_id}) do
-            Logger.warning("coordinator: runner abort of #{run_id} failed: #{inspect(reason)}")
-            Runs.abort(run)
+          case Runner.abort(run_id) do
+            :ok ->
+              {:ok, :aborting}
+
+            {:error, reason} ->
+              Logger.warning("coordinator: runner abort of #{run_id} failed: #{inspect(reason)}")
+              Runs.abort(run)
           end
 
         _ ->
@@ -156,7 +180,7 @@ defmodule Conductor.Coordinator do
   def handle_cast(:pump, state), do: {:noreply, pump(state)}
 
   @impl true
-  def handle_info({:runner, %{"type" => "run_settled", "run_id" => run_id} = settled}, state) do
+  def handle_info({:run_settled, run_id, settled}, state) do
     case Runs.get_run(run_id) do
       %Run{} = run ->
         {:noreply, settle(run, settled, state)}
@@ -165,8 +189,6 @@ defmodule Conductor.Coordinator do
         {:noreply, state}
     end
   end
-
-  def handle_info({:runner, _event}, state), do: {:noreply, state}
 
   def handle_info({ref, result}, %{jobs: jobs} = state) when is_map_key(jobs, ref) do
     Process.demonitor(ref, [:flush])
@@ -200,22 +222,18 @@ defmodule Conductor.Coordinator do
   # Running or waiting, but the runner never got (or lost) the run: provision again, which re-sends start_run.
   defp reconcile(run, nil, state), do: start_provision(run, state)
 
-  defp reconcile(run, %{"status" => "settled", "settled" => settled}, state) do
+  defp reconcile(run, %{status: :settled, settled: settled}, state) do
     settle(run, settled, state)
   end
 
-  defp reconcile(run, %{"status" => status} = known, state) do
-    Runs.sync_questions(run.id, known["questions"] || [])
-    Runs.ingest(%{"type" => "run_state", "run_id" => run.id, "status" => status})
+  defp reconcile(run, %{status: status, questions: questions} = known, state) do
+    Runs.sync_questions(run.id, questions, known.asked_at)
+    Runs.set_run_state(run.id, status, known.asked_at)
     state
   end
 
   defp settle(run, settled, state) do
-    case Runs.settle(run, %{
-           outcome: settled["outcome"],
-           summary: settled["summary"],
-           error: settled["error"]
-         }) do
+    case Runs.settle(run, Map.take(settled, [:outcome, :summary, :error])) do
       {:ok, run} -> start_handoff(run, state)
       {:error, _} -> state
     end
@@ -256,7 +274,7 @@ defmodule Conductor.Coordinator do
   end
 
   defp fail(run_id, kind, reason) do
-    message = if is_binary(reason), do: reason, else: inspect(reason)
+    message = Conductor.Reason.text(reason)
     Logger.error("coordinator: #{kind} of #{run_id} failed: #{message}")
 
     case Runs.get_run(run_id) do
@@ -278,33 +296,24 @@ defmodule Conductor.Coordinator do
     number = GitHub.number(run.issue_key)
 
     with {:ok, _} <- GitHub.transition(project, number, project.active_status),
-         {:ok, github} <- GitHub.run_context(project, run.issue_snapshot),
          {:ok, ws} <- Workspace.provision(repo, Integer.to_string(number), run.issue_snapshot),
          {:ok, run} <- Runs.set_workspace_path(run, %{workspace_path: ws.path}),
          {:ok, run} <- Runs.set_branch(run, %{branch: ws.branch}),
          :ok <- record_setup(run, ws.setup_output),
-         # A run that is provisioned again keeps the models it started with: the runner still has them, and the
-         # settings may have changed since.
+         # A run that is provisioned again keeps the models it started with: its subagents are declared on them,
+         # and the settings may have changed since.
          models when is_map(models) <-
            run.models || Config.run_models(Config.get_settings()) ||
              {:error, "no head model configured"},
          _ <- Conductor.Classification.persist(run),
-         prompt = Prompt.render(run.issue_snapshot, project, ws.branch, ws.base),
-         command = %{
-           type: "start_run",
-           run_id: run.id,
-           cwd: ws.path,
-           prompt: prompt,
-           models: models,
-           github: github
-         },
-         # Setup is complete before start_run can emit events. Its reply and first
-         # run_state can arrive together, so advancing after the reply loses input events.
-         # The models are kept on the run in the step that sends them.
+         prompt = Prompt.render(run.issue_snapshot, project, ws.branch, ws.base, run.id),
+         # Setup is complete before the runner reports on the run: its first state can arrive before
+         # start_run returns, so advancing after it would lose that. The models are kept on the run before
+         # they are sent.
          _ <- Runs.provision_end(Runs.get_run!(run_id), %{models: models}),
-         {:ok, _} <- Runner.call(command) do
+         {:ok, _} <- Runner.start_run(run.id, ws.path, prompt, models) do
       case Runs.get_run!(run_id) do
-        %Run{status: :failed} -> Runner.call(%{type: "abort", run_id: run_id})
+        %Run{status: :failed} -> Runner.abort(run_id)
         _ -> :ok
       end
 
@@ -351,12 +360,7 @@ defmodule Conductor.Coordinator do
     end
   end
 
-  defp send_message(run_id, text) do
-    with {:ok, %{"submission_id" => id}} <-
-           Runner.call(%{type: "message", run_id: run_id, text: text}) do
-      {:ok, id}
-    end
-  end
+  defp send_message(run_id, text), do: Runner.message(run_id, text)
 
   defp refresh_review(%Run{status: :completed} = run) do
     with {:ok, pr} <- GitHub.pull_request(run.project.repo, run.pr_url) do
@@ -394,8 +398,8 @@ defmodule Conductor.Coordinator do
          {:ok, _} <-
            GitHub.transition(run.project, GitHub.number(run.issue_key), run.project.active_status),
          {:ok, running} <- Runs.resume_review(run) do
-      case Runner.call(%{type: "resume_run", run_id: run.id, text: text}) do
-        {:ok, %{"submission_id" => id}} ->
+      case Runner.resume(run.id, text) do
+        {:ok, id} ->
           {:ok, id}
 
         {:error, _} = error ->
@@ -407,12 +411,12 @@ defmodule Conductor.Coordinator do
   end
 
   # The failed conversation goes on in its workspace: with the message as new input, or without one from where it
-  # stopped (Pi's `continue`). The runner refuses an empty one when the agent had finished rather than failed.
+  # stopped (opencode's resume). The runner refuses an empty one when the agent had finished rather than failed.
   defp continue_failed(run, text) do
     with :ok <- continuable(run),
          {:ok, running} <- Runs.continue(run) do
-      case Runner.call(%{type: "resume_run", run_id: run.id, text: text}) do
-        {:ok, %{"submission_id" => id}} ->
+      case Runner.resume(run.id, text) do
+        {:ok, id} ->
           {:ok, id}
 
         {:error, _} = error ->

@@ -35,7 +35,8 @@ conductor-*.tar
 npm-debug.log
 /assets/node_modules/
 
-# The runner's durable state and build output live under runner/ (see runner/.gitignore).
+# Conductor's opencode server: its config, database and sessions.
+/data/
 
 # Editor language server
 /.elixir_ls/

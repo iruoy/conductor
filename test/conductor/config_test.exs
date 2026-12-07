@@ -74,25 +74,20 @@ defmodule Conductor.ConfigTest do
     end
   end
 
-  test "models keep the known roles in the runner's shape and fall back to the head" do
+  test "models keep the known roles as opencode model references and fall back to the head" do
     models = %{
-      "head" => %{
-        "provider" => "faux",
-        "modelId" => "head-1",
-        "reasoning" => "high",
-        "extra" => true
-      },
-      "low" => %{"provider" => "", "modelId" => "low-1", "reasoning" => nil},
-      "medium" => %{"modelId" => ""},
-      "high" => %{"provider" => "faux"},
-      "unknown" => %{"modelId" => "ignored"}
+      "head" => %{"providerID" => "faux", "id" => "head-1", "variant" => "high", "extra" => true},
+      "low" => %{"providerID" => "faux", "id" => "low-1", "variant" => ""},
+      "medium" => %{"providerID" => "faux", "id" => ""},
+      "high" => %{"id" => "high-1"},
+      "unknown" => %{"providerID" => "faux", "id" => "ignored"}
     }
 
     assert {:ok, settings} = Ash.update(Config.get_settings(), %{models: models})
 
     expected = %{
-      "head" => %{"provider" => "faux", "modelId" => "head-1", "reasoning" => "high"},
-      "low" => %{"modelId" => "low-1"}
+      "head" => %{"providerID" => "faux", "id" => "head-1", "variant" => "high"},
+      "low" => %{"providerID" => "faux", "id" => "low-1"}
     }
 
     assert Config.get_settings().models == expected

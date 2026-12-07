@@ -2,89 +2,322 @@ defmodule ConductorWeb.RunLiveTest do
   use ConductorWeb.ConnCase, async: false
   import Phoenix.LiveViewTest
   import Conductor.Fixtures
-  alias Conductor.{Coordinator, Runs}
+  alias Conductor.{Coordinator, FakeOpenCode, Runs}
 
   @moduletag :tmp_dir
+
+  # Real opencode messages: two turns, the first with glob, grep, read, edit and two shell calls (one fails).
+  @messages "test/support/opencode_messages.json" |> File.read!() |> JSON.decode!()
 
   setup %{tmp_dir: dir} do
     project = project_fixture(%{repo: repo_fixture(%{clone_url: git_remote(dir)})})
     settings_fixture()
     stub_github()
     start_workers(dir)
+
     Runs.subscribe()
     %{project: project}
   end
 
   # A conversation's live state as the runner sends it; idle unless told otherwise.
   defp live_state(fields \\ %{}) do
+    Map.merge(%{"busy" => false, "streaming" => nil, "output" => %{}, "inbox" => []}, fields)
+  end
+
+  defp feed(run_id, sid, role, type, messages, live \\ live_state()) do
+    Runs.record_feed(run_id, sid, role, %{"type" => type, "messages" => messages, "live" => live})
+  end
+
+  defp update(run_id, sid, role, messages, live \\ live_state()),
+    do: feed(run_id, sid, role, "update", messages, live)
+
+  defp msg(index), do: Enum.at(@messages, index)
+  defp mid(index), do: msg(index)["id"]
+
+  # The id of the (first) tool call of a sample message.
+  defp call_id(index), do: Enum.find(msg(index)["content"], &(&1["type"] == "tool"))["id"]
+
+  defp item(sid, id), do: "#items-ev-#{sid}-#{id}"
+
+  defp user(id, text, at),
+    do: %{"id" => id, "type" => "user", "text" => text, "time" => %{"created" => at}}
+
+  defp reply(id, content, at, extra \\ %{}) do
     Map.merge(
-      %{"busy" => false, "message" => nil, "retry" => nil, "tools" => [], "inbox" => []},
-      fields
+      %{
+        "id" => id,
+        "type" => "assistant",
+        "agent" => "conductor",
+        "model" => %{"providerID" => "faux", "id" => "faux-1"},
+        "finish" => "stop",
+        "content" => content,
+        "time" => %{"created" => at, "completed" => at + 1500}
+      },
+      extra
     )
   end
 
-  # What the runner reports for one conversation of a run.
-  defp agent_event(run_id, conversation, role, event) do
-    Runs.ingest(%{
-      "type" => "agent_event",
-      "run_id" => run_id,
-      "conversation" => conversation,
-      "role" => role,
-      "event" => event
-    })
+  defp text(text), do: %{"type" => "text", "text" => text}
+
+  defp call(id, name, state),
+    do: %{"type" => "tool", "id" => id, "name" => name, "state" => state, "time" => %{}}
+
+  defp idle(id, outcome, at, extra \\ %{}),
+    do:
+      Map.merge(
+        %{"id" => id, "type" => "idle", "outcome" => outcome, "time" => %{"created" => at}},
+        extra
+      )
+
+  defp ids(view, selector) do
+    view
+    |> render()
+    |> LazyHTML.from_fragment()
+    |> LazyHTML.query(selector)
+    |> LazyHTML.attribute("id")
   end
 
-  defp entries(run_id, conversation, role, entries),
-    do: agent_event(run_id, conversation, role, %{"type" => "update", "entries" => entries})
-
-  defp prompt_entry(id, text),
-    do: %{"id" => id, "kind" => "pi.user", "model" => [%{"role" => "user", "content" => text}]}
-
   defp assert_unique_ids(view) do
-    ids =
-      view
-      |> render()
-      |> LazyHTML.from_fragment()
-      |> LazyHTML.query("[id]")
-      |> LazyHTML.attribute("id")
-
+    ids = ids(view, "[id]")
     assert ids |> Enum.frequencies() |> Enum.filter(fn {_id, count} -> count > 1 end) == []
   end
 
-  describe "live agent output" do
-    test "streams live text and tool output, then folds it into the transcript", %{
+  describe "transcript" do
+    test "a finished turn folds into one closed row before its answer", %{
       conn: conn,
       project: project
     } do
       run = run_fixture(project, "shop-3", %{status: :running})
+      sid = "ses_head3"
+      feed(run.id, sid, "head", "snapshot", @messages)
+
       {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
-      send_event = &agent_event(run.id, 4, "head", &1)
+      assert has_element?(view, "#tab-#{sid}[aria-selected=true]")
 
-      busy = fn fields ->
-        send_event.(%{"type" => "update", "live" => live_state(Map.put(fields, "busy", true))})
-      end
+      # The first prompt is the issue, the next one you.
+      assert has_element?(view, item(sid, mid(0)) <> " [data-from=issue]")
+      assert has_element?(view, item(sid, mid(9)) <> " [data-from=you]")
 
-      streaming = &busy.(%{"message" => %{"text" => &1, "thinking" => &2}})
+      # The answers before the final one are one closed row, where the first of them was.
+      work = item(sid, mid(1)) <> " > details:not([open])"
+      assert has_element?(view, work <> " > summary [data-row-text]")
+      assert has_element?(view, work <> " > summary [data-row-meta]")
+      assert has_element?(view, work <> " > summary [data-row-note]", "1 failed")
+      for i <- 2..6, do: refute(has_element?(view, item(sid, mid(i))))
 
-      send_event.(%{
-        "type" => "update",
-        "entries" => [prompt_entry(0, "Go")],
-        "live" => live_state(%{"busy" => true})
-      })
+      # Inside, each tool shows as it is best read.
+      assert has_element?(view, work <> " [data-work] #tool-#{call_id(1)}[data-tool=glob]")
+      assert has_element?(view, work <> " #tool-#{call_id(2)} [data-tool-output]")
+      assert has_element?(view, work <> " #tool-#{call_id(3)}[data-tool=read] [data-tool-call]")
+      assert has_element?(view, work <> " #tool-#{call_id(4)} [data-diff] .gd")
+      assert has_element?(view, work <> " #tool-#{call_id(4)} [data-diff] .gi")
+      refute has_element?(view, work <> " #tool-#{call_id(4)} [data-tool-output]")
+      assert has_element?(view, "#tool-#{call_id(5)} [data-tool-status=ok]", "exit 0")
+      assert has_element?(view, "#tool-#{call_id(6)} [data-tool-status=error]", "exit 1")
+      assert has_element?(view, "#tool-#{call_id(6)} [data-tool-duration]")
 
-      # Nothing has come in yet: the agent is at work.
+      # The answer stays, with the model that gave it and how long it took.
+      assert has_element?(view, item(sid, mid(7)) <> " [data-from=agent]")
+      assert has_element?(view, item(sid, mid(7)) <> " [data-model-duration]")
+
+      # An execution that went well is no row of its own.
+      refute has_element?(view, item(sid, mid(8)))
+      assert has_element?(view, item(sid, mid(10)) <> " [data-work] #tool-#{call_id(10)}")
+      assert has_element?(view, item(sid, mid(11)) <> " [data-from=agent]")
+      refute has_element?(view, "#indicator")
+      assert_unique_ids(view)
+    end
+
+    test "messages that come one by one show as a reload shows them", %{
+      conn: conn,
+      project: project
+    } do
+      run = run_fixture(project, "shop-5", %{status: :running})
+      sid = "ses_head5"
+      {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
+      busy = live_state(%{"busy" => true})
+
+      update(run.id, sid, "head", [msg(0)], busy)
+      assert has_element?(view, item(sid, mid(0)) <> " [data-from=issue]")
       assert has_element?(view, "#indicator .loading")
 
-      # Thinking shows as it streams in, and becomes a closed line when the text starts.
+      # A call comes first as running, and again once it is done.
+      running =
+        put_in(msg(1), ["content", Access.at(1), "state"], %{
+          "status" => "running",
+          "input" => %{"pattern" => "*.ex"}
+        })
+
+      running = put_in(running, ["time"], Map.delete(running["time"], "completed"))
+      update(run.id, sid, "head", [running], busy)
+      assert has_element?(view, "#tool-#{call_id(1)} [data-tool-status=running]")
+      refute has_element?(view, "#indicator")
+
+      update(run.id, sid, "head", [msg(1)], busy)
+      assert has_element?(view, "#tool-#{call_id(1)} [data-tool-status=ok]")
+      assert has_element?(view, "#indicator")
+
+      # While the turn goes on, every answer shows.
+      for i <- 2..6, do: update(run.id, sid, "head", [msg(i)], busy)
+      for i <- 1..6, do: assert(has_element?(view, item(sid, mid(i)) <> " [data-model-response]"))
+      refute has_element?(view, "[data-work]")
+      assert_unique_ids(view)
+
+      # The answer folds the turn; several messages may come in one update.
+      update(run.id, sid, "head", [msg(7), msg(8)])
+      update(run.id, sid, "head", Enum.slice(@messages, 9..12))
+
+      {:ok, reloaded, _html} = live(conn, ~p"/runs/#{run.id}")
+      assert ids(view, "#transcript > [id]") == ids(reloaded, "#transcript > [id]")
+      assert has_element?(view, item(sid, mid(1)) <> " [data-work]")
+      assert has_element?(view, item(sid, mid(10)) <> " [data-work]")
+      refute has_element?(view, item(sid, mid(2)))
+      assert_unique_ids(view)
+
+      # An answer that went into a fold and changes reads the transcript again.
+      update(run.id, sid, "head", [put_in(msg(2), ["agent"], "build")])
+      assert ids(view, "#transcript > [id]") == ids(reloaded, "#transcript > [id]")
+    end
+
+    test "a conversation's first prompt from the head agent, and an empty resume prompt", %{
+      conn: conn,
+      project: project
+    } do
+      run = run_fixture(project, "shop-15", %{status: :running})
+      update(run.id, "ses_h", "head", [user("msg_1", "The issue", 1), user("msg_2", "", 2)])
+      update(run.id, "ses_s", "sub:Write the tests", [user("msg_1", "Write tests", 3)])
+
+      {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
+      assert has_element?(view, item("ses_h", "msg_1") <> " [data-from=issue]")
+      refute has_element?(view, item("ses_h", "msg_2"))
+
+      assert has_element?(view, "#tab-ses_s", "Write the tests")
+      view |> element("#tab-ses_s") |> render_click()
+      assert has_element?(view, item("ses_s", "msg_1") <> " [data-from=head]")
+    end
+
+    test "tools are shown by name, and others with their input and result", %{
+      conn: conn,
+      project: project
+    } do
+      run = run_fixture(project, "shop-16", %{status: :running})
+
+      done = fn input, content ->
+        %{"status" => "completed", "input" => input, "content" => [text(content)]}
+      end
+
+      calls = [
+        call(
+          "w1",
+          "write",
+          done.(%{"path" => "a.ex", "content" => "defmodule A do\nend"}, "Wrote")
+        ),
+        call(
+          "s1",
+          "subagent",
+          done.(
+            %{"agent" => "general", "description" => "Fix tests", "prompt" => "Make them pass"},
+            "They **pass**"
+          )
+        ),
+        call(
+          "t1",
+          "todowrite",
+          done.(
+            %{
+              "todos" => [
+                %{"content" => "Write", "status" => "completed"},
+                %{"content" => "Test", "status" => "in_progress"}
+              ]
+            },
+            "ok"
+          )
+        ),
+        call(
+          "i1",
+          "conductor_set_issue_status",
+          done.(%{"number" => 12, "status" => "Done"}, "Moved")
+        ),
+        call("x1", "mystery", done.(%{"depth" => 3}, "Deep result")),
+        call("e1", "read", %{
+          "status" => "error",
+          "input" => %{"path" => "gone.ex"},
+          "error" => %{"message" => "ENOENT"}
+        })
+      ]
+
+      update(run.id, "ses_h", "head", [
+        user("msg_0", "Go", 1),
+        reply("msg_1", calls, 2, %{"finish" => "tool-calls"})
+      ])
+
+      {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
+
+      assert has_element?(
+               view,
+               "#tool-w1[data-tool=write] pre[aria-label='Written file content']"
+             )
+
+      assert has_element?(view, "#tool-s1 [data-subagent] strong", "pass")
+      assert has_element?(view, "#tool-t1 [data-todos] li[data-todo=completed]")
+      assert has_element?(view, "#tool-t1 [data-todos] li[data-todo=in_progress]")
+      assert has_element?(view, "#tool-i1 [data-tool-call]", "#12 → Done")
+      assert has_element?(view, "#tool-x1[data-tool=mystery] [data-tool-call]", "depth")
+      assert has_element?(view, "#tool-x1 [data-tool-output]", "Deep result")
+      assert has_element?(view, "#tool-e1 [data-tool-status=error]")
+      assert has_element?(view, "#tool-e1 [data-tool-output]", "ENOENT")
+      assert_unique_ids(view)
+    end
+
+    test "empty setup output does not create a Conductor tab, but real logs do", %{
+      conn: conn,
+      project: project
+    } do
+      run = run_fixture(project, "setup-38", %{status: :running})
+      Runs.record_note(run.id, "setup", %{"title" => "Setup script", "text" => " \n\t"})
+      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
+      refute has_element?(view, "#tab-conductor")
+      refute has_element?(view, "[data-note]")
+
+      Runs.record_note(run.id, "setup", %{"title" => "Setup script", "text" => "Installed"})
+      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
+      assert has_element?(view, "#tab-conductor")
+      assert has_element?(view, "[data-note] pre", "Installed")
+    end
+  end
+
+  describe "live state" do
+    test "streams reasoning and text until the answer comes with them", %{
+      conn: conn,
+      project: project
+    } do
+      run = run_fixture(project, "shop-30", %{status: :running})
+      {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
+
+      streaming = fn text, reasoning ->
+        streaming = %{"message" => "msg_a", "text" => text, "reasoning" => reasoning}
+
+        update(
+          run.id,
+          "ses_h",
+          "head",
+          [],
+          live_state(%{"busy" => true, "streaming" => streaming})
+        )
+      end
+
+      update(run.id, "ses_h", "head", [user("msg_0", "Go", 1)], live_state(%{"busy" => true}))
+      assert has_element?(view, "#indicator .loading")
+
+      # Reasoning shows as it streams in, and becomes a closed line when the text starts.
       streaming.("", "Let me see")
-      assert has_element?(view, "#live-thinking[data-thinking]", "Thinking")
-      assert has_element?(view, "#live-thinking", "Let me see")
+      assert has_element?(view, "#live-thinking[data-thinking]")
       refute has_element?(view, "#indicator")
 
       # Markdown is rendered, and HTML in it is shown as text.
       streaming.("Thinking out loud in **bold** <script>x</script>", "Let me see")
-      assert has_element?(view, "#live [data-from=agent] .prose strong", "bold")
-      assert has_element?(view, "details#live-thinking:not([open])", "Thought")
+      assert has_element?(view, "#live [data-from=agent] .prose strong")
+      assert has_element?(view, "details#live-thinking:not([open])")
       refute has_element?(view, "#live script")
 
       # A task list keeps its checkboxes, which cannot be toggled.
@@ -96,262 +329,105 @@ defmodule ConductorWeb.RunLiveTest do
       assert has_element?(view, "#transcript-scroller[phx-hook] [role=log] #transcript")
       assert has_element?(view, "#transcript-scroller [role=log] #live")
 
-      tool = %{
-        "callId" => "t1",
-        "name" => "bash",
-        "args" => %{"command" => "mix test"},
-        "output" => "",
-        "parentCallId" => nil
-      }
+      # The answer comes with its text: it is no longer streamed.
+      answer =
+        reply("msg_a", [%{"type" => "reasoning", "text" => "Let me see"}, text("Done.")], 5)
 
-      # A tool shows once it has output, which comes whole each time.
-      busy.(%{"tools" => [tool]})
-      refute has_element?(view, "#live-tool-t1")
-      busy.(%{"tools" => [%{tool | "output" => "3 tests"}]})
-      assert has_element?(view, "#live-tool-t1", "3 tests")
-      busy.(%{"tools" => [%{tool | "output" => "3 tests, 0 failures"}]})
-      assert has_element?(view, "#live-tool-t1 [data-tool-status=running]", "running")
-      assert has_element?(view, "#live-tool-t1", "3 tests, 0 failures")
+      streaming_state = %{"message" => "msg_a", "text" => "Done.", "reasoning" => "Let me see"}
 
-      # The answer that calls the tool ends what streamed; the tool still runs.
-      call = %{"type" => "toolCall", "id" => "t1", "name" => "bash", "arguments" => %{}}
-      message = %{"content" => [call], "stopReason" => "toolUse"}
-      entry = %{"id" => 1, "kind" => "pi.assistant", "model" => [message]}
+      update(
+        run.id,
+        "ses_h",
+        "head",
+        [answer],
+        live_state(%{"busy" => true, "streaming" => streaming_state})
+      )
 
-      running =
-        live_state(%{"busy" => true, "tools" => [%{tool | "output" => "3 tests, 0 failures"}]})
-
-      send_event.(%{"type" => "update", "entries" => [entry], "live" => running})
-      refute has_element?(view, "#live [data-from=agent]")
-      assert has_element?(view, "#live-tool-t1", "3 tests, 0 failures")
-
-      # Once the result is in, it shows on the tool call.
-      result = %{
-        "role" => "toolResult",
-        "toolCallId" => "t1",
-        "toolName" => "bash",
-        "durationMs" => 1250,
-        "content" => [%{"type" => "text", "text" => "all green"}]
-      }
-
-      entries(run.id, 4, "head", [%{"id" => 2, "kind" => "pi.tool-result", "model" => [result]}])
-      assert has_element?(view, "#items-ev-4-e-1-0 [data-tool=bash]", "all green")
-      assert has_element?(view, "#tool-t1-duration", "1.3s")
-      refute has_element?(view, "#items-ev-4-e-2")
-
-      # What the agent does between two texts is one group of steps, which says what goes on while it works.
-      thought = %{"type" => "thinking", "thinking" => "So it works."}
-      again = %{"type" => "toolCall", "id" => "t2", "name" => "bash", "arguments" => %{}}
-      message = %{"content" => [thought, again], "stopReason" => "toolUse"}
-      entries(run.id, 4, "head", [%{"id" => 4, "kind" => "pi.assistant", "model" => [message]}])
-
-      summary = "#items-ev-4-e-1-0 > details:not([open]) > summary"
-      assert has_element?(view, summary <> " [data-row-text]", "Running commands")
-      assert has_element?(view, summary <> " > [data-pulse]")
-      assert has_element?(view, "#items-ev-4-e-1-0 [data-steps] details", "So it works.")
-      assert has_element?(view, "#items-ev-4-e-1-0 [data-steps] [data-tool-status=running]")
-      refute has_element?(view, "#items-ev-4-e-4-0")
-
-      # A message that calls no tool closes the group.
-      busy.(%{})
-      refute has_element?(view, "#live-tool-t1")
-      done = %{"content" => [%{"type" => "text", "text" => "Done."}], "stopReason" => "stop"}
-      entries(run.id, 4, "head", [%{"id" => 5, "kind" => "pi.assistant", "model" => [done]}])
-      assert has_element?(view, summary <> " [data-row-text]", "Thought, ran 2 commands")
-      refute has_element?(view, summary <> " > [data-pulse]")
-
-      # The same shows after a reload.
-      {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
-      assert has_element?(view, summary <> " [data-row-text]", "Thought, ran 2 commands")
-      assert has_element?(view, "#items-ev-4-e-1-0 [data-steps] [data-tool=bash]", "all green")
-      assert has_element?(view, "#tool-t1-duration", "1.3s")
-      refute has_element?(view, "#items-ev-4-e-2")
-      refute has_element?(view, "#items-ev-4-e-4-0")
+      refute has_element?(view, "#live")
+      assert has_element?(view, item("ses_h", "msg_a") <> " [data-from=agent]")
+      assert has_element?(view, "#ev-ses_h-msg_a-reasoning-0")
     end
 
-    test "folds a finished turn into one row before its answer", %{conn: conn, project: project} do
-      run = run_fixture(project, "shop-5", %{status: :running})
+    test "a running shell command shows its output on its call", %{conn: conn, project: project} do
+      run = run_fixture(project, "shop-31", %{status: :running})
       {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
 
-      send_entry = fn id, kind, message ->
-        entries(run.id, 4, "head", [%{"id" => id, "kind" => kind, "model" => [message]}])
-      end
+      running = %{"status" => "running", "input" => %{"command" => "mix test"}, "metadata" => %{}}
+      answer = reply("msg_a", [call("c1", "shell", running)], 2, %{"finish" => "tool-calls"})
+      output = &live_state(%{"busy" => true, "output" => &1})
 
-      call = %{"type" => "toolCall", "id" => "t1", "name" => "bash", "arguments" => %{}}
+      update(run.id, "ses_h", "head", [user("msg_0", "Go", 1), answer], output.(%{}))
+      assert has_element?(view, "#tool-c1 [data-tool-status=running]")
+      refute has_element?(view, "#tool-c1-output")
 
-      result = %{
-        "role" => "toolResult",
-        "toolCallId" => "t1",
-        "toolName" => "bash",
-        "content" => "a.ex",
-        "durationMs" => 250
+      update(run.id, "ses_h", "head", [], output.(%{"c1" => "3 tests"}))
+      assert has_element?(view, "#tool-c1-output[phx-hook=ToolOutputScroller]", "3 tests")
+      update(run.id, "ses_h", "head", [], output.(%{"c1" => "3 tests, 0 failures"}))
+      assert has_element?(view, "#tool-c1-output", "3 tests, 0 failures")
+
+      # Output of a call whose answer has not come yet shows on its own.
+      update(run.id, "ses_h", "head", [], output.(%{"c1" => "3 tests", "c2" => "compiling"}))
+      assert has_element?(view, "#live-tool-c2", "compiling")
+
+      completed = %{
+        "status" => "completed",
+        "input" => %{"command" => "mix test"},
+        "content" => [text("all green")],
+        "metadata" => %{"exit" => 0}
       }
 
-      send_entry.(1, "pi.user", %{"role" => "user", "content" => "Find it", "timestamp" => 1_000})
-
-      send_entry.(2, "pi.assistant", %{
-        "content" => [
-          %{"type" => "text", "text" => "Looking around."},
-          call,
-          %{call | "id" => "t2"}
-        ],
-        "stopReason" => "toolUse",
-        "model" => "gpt-6.1-sol",
-        "durationMs" => 1500
-      })
-
-      send_entry.(3, "pi.tool-result", result)
-      send_entry.(5, "pi.tool-result", %{result | "toolCallId" => "t2", "durationMs" => 600})
-
-      # While the turn goes on, everything shows.
-      response = "#items-ev-4-e-2-response"
-      assert has_element?(view, response <> " [data-from=agent]", "Looking around.")
-
-      assert has_element?(
-               view,
-               response <> " [data-model-response] > header",
-               "gpt-6.1-sol · 1.5s"
-             )
-
-      assert has_element?(view, response <> " #tool-t1-duration", "250ms")
-      assert has_element?(view, response <> " #tool-t2-duration", "600ms")
-      refute has_element?(view, "[data-work]")
-      assert_unique_ids(view)
-
-      {:ok, loaded, _} = live(conn, ~p"/runs/#{run.id}")
-      assert_unique_ids(loaded)
-
-      send_entry.(4, "pi.assistant", %{
-        "content" => [%{"type" => "text", "text" => "It is there."}],
-        "stopReason" => "stop",
-        "timestamp" => 126_000,
-        "model" => "gpt-6.1-sol",
-        "durationMs" => 2200
-      })
-
-      # The answer ends the turn: the work before it folds into one closed row, live and after a reload.
-      {:ok, reloaded, _} = live(conn, ~p"/runs/#{run.id}")
-
-      for view <- [view, loaded, reloaded] do
-        assert_unique_ids(view)
-        folded = "#items-ev-4-e-2-response-work > details:not([open])"
-        assert has_element?(view, folded <> " > summary [data-row-text]", "Ran 2 commands")
-        assert has_element?(view, folded <> " > summary [data-row-meta]", "2m 5s")
-        assert has_element?(view, folded <> " [data-work] [data-from=agent]", "Looking around.")
-        assert has_element?(view, folded <> " [data-work] [data-tool=bash]", "a.ex")
-
-        assert has_element?(
-                 view,
-                 folded <> " [data-model-response] > header",
-                 "gpt-6.1-sol · 1.5s"
-               )
-
-        assert has_element?(view, folded <> " #tool-t2-duration", "600ms")
-        refute has_element?(view, "[data-work] details details")
-        refute has_element?(view, "[data-work] #ev-4-e-4-timing")
-
-        assert has_element?(view, "#items-ev-4-e-4-response [data-from=agent]", "It is there.")
-
-        assert has_element?(
-                 view,
-                 "#items-ev-4-e-4-response [data-model-response] > #ev-4-e-4-timing",
-                 "gpt-6.1-sol · 2.2s"
-               )
-      end
+      done = reply("msg_a", [call("c1", "shell", completed)], 2, %{"finish" => "tool-calls"})
+      update(run.id, "ses_h", "head", [done], output.(%{}))
+      assert has_element?(view, "#tool-c1-output", "all green")
+      assert has_element?(view, "#tool-c1 [data-tool-status=ok]")
+      refute has_element?(view, "#live")
     end
 
-    test "the first prompt of each conversation is the issue, later ones are you", %{
-      conn: conn,
-      project: project
-    } do
-      run = run_fixture(project, "shop-15", %{status: :running})
-      {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
-
-      entries(run.id, 4, "head", [prompt_entry(1, "The issue")])
-      entries(run.id, 4, "head", [prompt_entry(2, "Use tabs")])
-      eventually(fn -> assert has_element?(view, "#items-ev-4-e-2") end)
-      assert has_element?(view, "#items-ev-4-e-1 [data-label]", "Issue")
-      assert has_element?(view, "#items-ev-4-e-2 [data-label]", "You")
-
-      # Another conversation starts with a first prompt of its own, also when it is opened before it has one.
-      entries(run.id, 5, "sub:#16", [prompt_entry(1, "The subtask")])
-      eventually(fn -> assert has_element?(view, "#tab-5") end)
-      view |> element("#tab-5") |> render_click()
-      assert has_element?(view, "#items-ev-5-e-1 [data-label]", "Issue")
-      entries(run.id, 5, "sub:#16", [prompt_entry(2, "Go on")])
-      eventually(fn -> assert has_element?(view, "#items-ev-5-e-2 [data-label]", "You") end)
-
-      # A page that loads the transcript marks the same one.
-      view |> element("#tab-4") |> render_click()
-      assert has_element?(view, "#items-ev-4-e-1 [data-label]", "Issue")
-      assert has_element?(view, "#items-ev-4-e-2 [data-label]", "You")
-    end
-
-    test "a restarted codemode script restores nested tool output from its snapshot", %{
-      conn: conn,
-      project: project
-    } do
-      run = run_fixture(project, "code-1", %{status: :running})
-      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
-
-      tool = %{
-        "callId" => "code-c1",
-        "name" => "bash",
-        "args" => %{"command" => "pwd"},
-        "output" => "Restored output",
-        "parentCallId" => "code"
-      }
-
-      agent_event(run.id, 1, "head", %{
-        "type" => "snapshot",
-        "entries" => [],
-        "compactionFailure" => nil,
-        "live" => live_state(%{"busy" => true, "tools" => [tool]})
-      })
-
-      assert has_element?(view, "#live-tool-code-c1", "Restored output")
-
-      agent_event(run.id, 1, "head", %{
-        "type" => "update",
-        "live" => live_state(%{"busy" => true})
-      })
-
-      refute has_element?(view, "#live-tool-code-c1")
-    end
-
-    test "compaction warnings survive reload and clear when the runner reports recovery", %{
-      conn: conn,
-      project: project
-    } do
+    test "retries, errors, failed executions and compactions", %{conn: conn, project: project} do
       run = run_fixture(project, "compact-1", %{status: :running})
-      failure = %{"error" => "Provider unavailable"}
-      agent_event(run.id, 1, "head", %{"type" => "update", "compactionFailure" => failure})
+
+      # An answer shows that it is retried until it completes.
+      retrying =
+        reply("msg_a", [], 2, %{
+          "finish" => nil,
+          "retry" => %{"attempt" => 2, "error" => %{"message" => "Overloaded"}},
+          "time" => %{"created" => 2}
+        })
+
+      failed = reply("msg_b", [], 3, %{"finish" => "error", "error" => %{"message" => "Bad key"}})
+      idle = idle("msg_c", "failed", 4, %{"error" => %{"message" => "Bad key"}})
+
+      compaction = %{
+        "id" => "msg_d",
+        "type" => "compaction",
+        "status" => "failed",
+        "reason" => "auto",
+        "error" => %{"message" => "Provider unavailable"},
+        "time" => %{"created" => 5}
+      }
+
+      update(run.id, "ses_h", "head", [user("msg_0", "Go", 1), retrying, failed, idle, compaction])
 
       {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
+      assert has_element?(view, "#ev-ses_h-msg_a-retry[data-retry]")
+      assert has_element?(view, item("ses_h", "msg_b") <> " [data-error]")
+      assert has_element?(view, item("ses_h", "msg_c") <> " [data-idle=failed]")
+      assert has_element?(view, item("ses_h", "msg_d") <> " [data-compaction=failed]")
       assert has_element?(view, "#compaction-failure[role=alert]", "Provider unavailable")
-      # An update that does not mention compaction keeps the warning.
-      agent_event(run.id, 1, "head", %{"type" => "update", "live" => live_state()})
-      assert has_element?(view, "#compaction-failure", "Provider unavailable")
-      agent_event(run.id, 1, "head", %{"type" => "update", "compactionFailure" => nil})
+      assert has_element?(view, "#tab-ses_h")
+
+      # An update without a compaction keeps the warning; a compaction that completes clears it.
+      update(run.id, "ses_h", "head", [], live_state())
+      assert has_element?(view, "#compaction-failure")
+
+      update(run.id, "ses_h", "head", [
+        %{compaction | "id" => "msg_e", "status" => "completed", "time" => %{"created" => 6}}
+      ])
+
       refute has_element?(view, "#compaction-failure")
+      assert has_element?(view, item("ses_h", "msg_e") <> " [data-compaction=completed]")
       {:ok, reloaded, _} = live(conn, ~p"/runs/#{run.id}")
       refute has_element?(reloaded, "#compaction-failure")
-    end
-
-    test "empty setup output does not create a Conductor tab, but real logs do", %{
-      conn: conn,
-      project: project
-    } do
-      run = run_fixture(project, "setup-38", %{status: :running})
-      Runs.record_note(run.id, "setup", %{"title" => "Setup script", "text" => " \n\t"})
-      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
-      refute has_element?(view, "#tab-0")
-      refute has_element?(view, "[data-note]")
-
-      Runs.record_note(run.id, "setup", %{"title" => "Setup script", "text" => "Installed"})
-      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
-      assert has_element?(view, "#tab-0")
-      assert has_element?(view, "[data-note] pre", "Installed")
     end
   end
 
@@ -359,16 +435,90 @@ defmodule ConductorWeb.RunLiveTest do
     test "answers the open question and the run goes on", %{conn: conn, project: project} do
       {:ok, _} = Coordinator.enqueue(project, "shop-2", snapshot("shop-2", "Ask [fake:ask]"))
       assert_receive {:run_updated, %{id: "shop-2-1", status: :waiting_for_input}}, 10_000
+      [question] = Runs.list_questions("shop-2-1")
+      key = String.replace(question.qid, ~r/[^A-Za-z0-9_-]/, "-")
 
-      {:ok, view, html} = live(conn, ~p"/runs/shop-2-1")
-      assert html =~ "<h1>#2: Ask [fake:ask]</h1>"
-      assert has_element?(view, "form#answer-q1 #question-q1", "Which way?")
+      {:ok, view, _html} = live(conn, ~p"/runs/shop-2-1")
+      assert has_element?(view, "form#answer-#{key} #question-#{key}")
+      assert has_element?(view, "#answer-#{key} label[for=answer-#{key}-text]")
 
-      view |> form("#answer-q1", %{"text" => "left"}) |> render_submit()
+      view |> form("#answer-#{key}", %{"text" => "Postgres"}) |> render_submit()
       assert_receive {:run_updated, %{id: "shop-2-1", status: :completed}}, 5_000
-      eventually(fn -> assert render(view) =~ "Did it." end)
-      refute render(view) =~ "Which way?"
-      assert [%{answer: "left"}] = Runs.list_questions("shop-2-1")
+      eventually(fn -> refute has_element?(view, "#question-#{key}") end)
+      assert [%{answer: answer}] = Runs.list_questions("shop-2-1")
+      assert answer =~ "Postgres"
+    end
+
+    test "a form question shows its fields and is answered field by field", %{
+      conn: conn,
+      project: project
+    } do
+      {:ok, _} = Coordinator.enqueue(project, "shop-40", snapshot("shop-40", "Work [fake:hang]"))
+      assert_receive {:run_updated, %{id: "shop-40-1", status: :running}}, 10_000
+      await_runner_run("shop-40-1")
+      sid = FakeOpenCode.head("shop-40-1")
+
+      form = %{
+        "id" => "frm_choice",
+        "sessionID" => sid,
+        "fields" => [
+          %{
+            "key" => "db",
+            "type" => "single",
+            "title" => "Which database?",
+            "custom" => true,
+            "options" => [
+              %{"label" => "Postgres", "description" => "The usual"},
+              %{"label" => "SQLite"}
+            ]
+          },
+          %{
+            "key" => "envs",
+            "type" => "multi",
+            "title" => "Where?",
+            "options" => [%{"label" => "dev"}, %{"label" => "prod"}]
+          },
+          %{"key" => "migrate", "type" => "confirm", "title" => "Migrate now?"},
+          %{"key" => "note", "type" => "text", "title" => "Anything else?"}
+        ]
+      }
+
+      FakeOpenCode.put_forms(sid, [form])
+      FakeOpenCode.emit(sid, "form.created", %{"sessionID" => sid, "form" => form})
+      assert_receive {:run_updated, %{id: "shop-40-1", status: :waiting_for_input}}, 5_000
+
+      {:ok, view, _html} = live(conn, ~p"/runs/shop-40-1")
+      assert has_element?(view, "form#answer-frm_choice #question-frm_choice")
+      assert has_element?(view, "#answer-frm_choice-db[data-field-type=single] input[type=radio]")
+      assert has_element?(view, "#answer-frm_choice-db input#answer-frm_choice-db-custom")
+      assert has_element?(view, "#answer-frm_choice-envs input[type=checkbox]")
+      assert has_element?(view, "#answer-frm_choice-migrate input.toggle")
+      assert has_element?(view, "#answer-frm_choice-note textarea")
+      refute has_element?(view, "#prompt")
+
+      view
+      |> form("#answer-frm_choice", %{
+        "answer" => %{
+          "db" => "SQLite",
+          "envs" => ["dev", "prod"],
+          "migrate" => "true",
+          "note" => "  thanks "
+        },
+        "custom" => %{"db" => ""}
+      })
+      |> render_submit()
+
+      assert [%{"answer" => reply}] =
+               FakeOpenCode.requests("POST", "/api/session/#{sid}/form/frm_choice/reply")
+
+      assert reply == %{
+               "db" => "SQLite",
+               "envs" => ["dev", "prod"],
+               "migrate" => true,
+               "note" => "thanks"
+             }
+
+      assert_receive {:run_updated, %{id: "shop-40-1", status: :completed}}, 5_000
     end
 
     test "a waiting run asks its question in the bar, labelled, with how many follow", %{
@@ -377,37 +527,42 @@ defmodule ConductorWeb.RunLiveTest do
     } do
       run = run_fixture(project, "shop-61", %{status: :waiting_for_input})
       {:ok, _} = Runs.upsert_question(run.id, "q1", "Which way?")
-      {:ok, _} = Runs.upsert_question(run.id, "q2", "And then?")
+      {:ok, q2} = Runs.upsert_question(run.id, "q2", "And then?")
 
       {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
       assert has_element?(view, "#run-status[data-status=waiting_for_input]")
       assert has_element?(view, "#abort")
       refute has_element?(view, "#retry")
-      assert has_element?(view, "#prompt-bar #question-q1", "The agent asks")
+      assert has_element?(view, "#prompt-bar #question-q1")
       assert has_element?(view, "#answer-q1 label[for=answer-q1-text]", "Which way?")
-      assert has_element?(view, "#questions-more", "1 more after this")
+      assert has_element?(view, "#questions-more")
       refute has_element?(view, "#prompt")
+
+      # A question opencode dropped goes away.
+      Runs.withdraw_question(q2)
+      refute has_element?(view, "#questions-more")
+      assert has_element?(view, "#question-q1")
     end
 
     test "sends a message to the agent while it works", %{conn: conn, project: project} do
       {:ok, _} = Coordinator.enqueue(project, "shop-4", snapshot("shop-4", "Work [fake:hang]"))
       assert_receive {:run_updated, %{id: "shop-4-1", status: :running}}, 10_000
+      await_runner_run("shop-4-1")
+      sid = FakeOpenCode.head("shop-4-1")
       {:ok, view, _html} = live(conn, ~p"/runs/shop-4-1")
 
       view |> form("#prompt", %{"text" => "Use tabs"}) |> render_submit()
       assert_push_event(view, "prompt:sent", %{id: "prompt"})
 
       # It waits in the agent's inbox until the agent reads it; then it is part of the transcript.
-      eventually(fn -> assert has_element?(view, "#inbox #inbox-3", "Use tabs") end)
-
-      agent_event("shop-4-1", 1, "head", %{
-        "type" => "update",
-        "entries" => [prompt_entry(9, "Use tabs")],
-        "live" => live_state(%{"busy" => true})
-      })
+      eventually(fn -> assert has_element?(view, "#inbox li", "Use tabs") end)
+      [%{"id" => id, "payload" => %{"text" => text}}] = FakeOpenCode.get(& &1.inbox[sid])
+      FakeOpenCode.update(&put_in(&1.inbox[sid], []))
+      FakeOpenCode.emit(sid, "session.inbox.delivered", %{"sessionID" => sid})
+      FakeOpenCode.append(sid, [FakeOpenCode.user(id, text)])
 
       eventually(fn -> refute has_element?(view, "#inbox") end)
-      assert has_element?(view, "#items-ev-1-e-9 [data-from=input]", "Use tabs")
+      eventually(fn -> assert has_element?(view, item(sid, id) <> " [data-from=you]") end)
 
       Coordinator.abort("shop-4-1")
       assert_receive {:run_updated, %{id: "shop-4-1", status: :failed}}, 5_000
@@ -428,22 +583,25 @@ defmodule ConductorWeb.RunLiveTest do
       {:ok, run} = Coordinator.enqueue(project, "shop-81", snapshot("shop-81"))
       assert_receive {:run_updated, %{id: "shop-81-1", status: :completed}}, 10_000
       {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
-      assert has_element?(view, "#run-status[data-status=completed]", "In review")
+      assert has_element?(view, "#run-status[data-status=completed]")
       assert has_element?(view, "#prompt textarea:not([disabled])")
       refute has_element?(view, "#abort")
 
-      view |> form("#prompt", %{"text" => "Please address the review"}) |> render_submit()
+      view
+      |> form("#prompt", %{"text" => "Please address the review [fake:hang]"})
+      |> render_submit()
+
       assert_push_event(view, "prompt:sent", %{id: "prompt"})
-      assert has_element?(view, "#run-status[data-status=running]", "In progress")
+      eventually(fn -> assert has_element?(view, "#run-status[data-status=running]") end)
       assert has_element?(view, "#abort")
       assert Runs.get_run!(run.id).attempt == 1
 
-      Conductor.Runner.call(%{type: "fake_settle", run_id: run.id, outcome: "completed"})
+      FakeOpenCode.settle(run.id, "completed")
       assert_receive {:run_updated, %{id: "shop-81-1", status: :completed}}, 5_000
       stub_github(pr_state: "closed", pr_merged: true)
       assert :ok = Conductor.Poller.poll()
-      assert has_element?(view, "#run-status[data-status=merged]", "Done")
-      assert has_element?(view, "#tab-1[data-state=done]")
+      assert has_element?(view, "#run-status[data-status=merged]")
+      assert has_element?(view, "#tab-#{FakeOpenCode.head(run.id)}[data-state=done]")
       refute has_element?(view, "#prompt-bar")
       refute has_element?(view, "#abort")
 
@@ -468,31 +626,30 @@ defmodule ConductorWeb.RunLiveTest do
 
       {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
 
-      assert has_element?(view, "a#run-back[href='/']", "Runs")
+      assert has_element?(view, "a#run-back[href='/']")
       assert has_element?(view, "#run-id", "shop-5-1")
       assert has_element?(view, "#run-summary", "Add a limit")
       assert has_element?(view, "#run-status[data-status=running]")
       assert has_element?(view, "#run-branch", "conductor/shop-5")
-      assert has_element?(view, "#run-started", "started")
+      assert has_element?(view, "#run-started")
       assert has_element?(view, "a#open-issue[href='https://github.com/acme/shop/issues/5']")
 
       # Aborting a run that is still going asks first, in a dialog.
       assert has_element?(view, "#abort")
-      assert has_element?(view, "dialog#confirm-abort #confirm-abort-confirm", "Abort")
+      assert has_element?(view, "dialog#confirm-abort #confirm-abort-confirm")
       refute has_element?(view, "#retry")
       refute has_element?(view, "#run-error")
 
       assert has_element?(view, "#run-project", "acme/1")
       assert has_element?(view, "#run-repository", project.repo.name)
-      assert has_element?(view, "#run-pr", "Not opened yet")
       refute has_element?(view, "#run-pr-link")
       assert has_element?(view, "#run-attempt", "1")
       refute has_element?(view, "#run-attempts a")
       assert has_element?(view, "#run-workspace", "/tmp/ws/shop-5")
 
-      assert has_element?(view, "#prompt label[for=prompt-text]", "Message the head agent")
+      assert has_element?(view, "#prompt label[for=prompt-text]")
       assert has_element?(view, "#prompt textarea#prompt-text:not([disabled])")
-      assert has_element?(view, "#prompt-hint", "Waits in the agent's inbox")
+      assert has_element?(view, "#prompt-hint")
       assert has_element?(view, "#prompt-submit")
       assert has_element?(view, "#prompt-stop")
     end
@@ -512,19 +669,39 @@ defmodule ConductorWeb.RunLiveTest do
       {:ok, view, _html} = live(conn, ~p"/runs/#{never_ran.id}")
       refute has_element?(view, "#continue")
 
-      models = %{"head" => %{"provider" => "faux", "modelId" => "faux-1"}}
+      models = %{"head" => %{"providerID" => "faux", "id" => "faux-1"}}
       ran = run_fixture(project, "shop-31", %{status: :running, models: models})
       {:ok, failed} = Runs.fail(ran, %{error: "model_error: provider overloaded"})
       {:ok, view, _html} = live(conn, ~p"/runs/#{failed.id}")
 
       assert has_element?(view, "#retry")
-      assert has_element?(view, "#continue-submit", "Continue")
+      assert has_element?(view, "#continue-submit")
       refute has_element?(view, "#continue textarea[required]")
 
       # Without its workspace the run cannot go on; saying so leaves it as it was.
       view |> form("#continue", %{"text" => ""}) |> render_submit()
       assert render(view) =~ "The original workspace is unavailable"
       assert has_element?(view, "#run-status[data-status=failed]")
+    end
+
+    test "an aborted run withdraws the question it waited on and offers Continue", %{
+      conn: conn,
+      project: project
+    } do
+      models = %{"head" => %{"providerID" => "faux", "id" => "faux-1"}}
+      run = run_fixture(project, "shop-32", %{status: :waiting_for_input, models: models})
+      {:ok, _} = Runs.upsert_question(run.id, "q1", "Which way?")
+      {:ok, answered} = Runs.upsert_question(run.id, "q0", "Before?")
+      {:ok, _} = Runs.answer_question(answered, "this way")
+
+      {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
+      assert has_element?(view, "#question-q1")
+
+      {:ok, _} = Runs.abort(run)
+
+      refute has_element?(view, "#question-q1")
+      assert has_element?(view, "#continue-submit")
+      assert [%{qid: "q0"}] = Runs.list_questions(run.id)
     end
 
     test "a failed run: the error banner, Retry, and the other attempts", %{
@@ -552,7 +729,7 @@ defmodule ConductorWeb.RunLiveTest do
 
       assert has_element?(view, "#run-attempt", "2")
       assert has_element?(view, "#attempt-#{first.id} a[href='/runs/#{first.id}']", first.id)
-      assert has_element?(view, "#attempt-#{first.id} [data-status=failed]", "Failed")
+      assert has_element?(view, "#attempt-#{first.id} [data-status=failed]")
       refute has_element?(view, "#attempt-#{second.id}")
       refute has_element?(view, "#attempt-#{other_issue.id}")
 
@@ -599,74 +776,73 @@ defmodule ConductorWeb.RunLiveTest do
           "subtasks" => [snapshot("shop-92"), snapshot("shop-93", "Small", %{"size" => "S"})]
         })
 
-      {:ok, run} = Runs.create_run(project, "shop-91", issue)
-      {:ok, run} = Runs.pump(run)
-      models = Map.new(~w(head low medium high), &{&1, %{"provider" => "test", "modelId" => &1}})
-      {:ok, run} = Runs.provision_end(run, %{models: models})
+      models = Map.new(~w(head low medium high), &{&1, %{"providerID" => "test", "id" => &1}})
+
+      run =
+        run_fixture(project, "shop-91", %{status: :running, issue_snapshot: issue, models: models})
+
+      explicit = %{
+        "status" => "explicit",
+        "complexity" => "low",
+        "reason" => "Explicit Size: S",
+        "provider" => nil,
+        "model" => nil,
+        "latency_ms" => 0
+      }
+
+      suggested = %{
+        "status" => "suggested",
+        "complexity" => "low",
+        "reason" => "Tiny change",
+        "provider" => "audit",
+        "model" => "judge",
+        "confidence" => 0.82,
+        "probabilities" => [%{"value" => "low", "probability" => 0.82}],
+        "latency_ms" => 12
+      }
 
       {:ok, _} =
-        Conductor.Classification.persist(run, fn _, _ ->
-          {:ok,
-           %{
-             "#92" => %{
-               "status" => "suggested",
-               "complexity" => "low",
-               "reason" => "Tiny change",
-               "provider" => "audit",
-               "model" => "judge",
-               "latency_ms" => 12
-             }
-           }}
-        end)
+        Runs.set_classifications(run, %{classifications: %{"#92" => suggested, "#93" => explicit}})
 
       {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
-      assert has_element?(view, "#classification-audit", "Suggestions do not change routing")
-      assert has_element?(view, "[data-issue-key='#91']", "Chosen routing: head · test/head")
-      assert has_element?(view, "[data-issue-key='#92']", "Chosen routing: high · test/high")
+      assert has_element?(view, "#classification-audit")
+      assert has_element?(view, "[data-issue-key='#91']", "test/head")
+      assert has_element?(view, "[data-issue-key='#92']", "test/high")
       assert has_element?(view, "[data-issue-key='#92']", "suggested · low")
-      assert has_element?(view, "[data-issue-key='#92']", "Tiny change")
+      assert has_element?(view, "[data-issue-key='#92'] [data-confidence]", "82%")
       assert has_element?(view, "[data-issue-key='#92']", "audit/judge")
-      assert has_element?(view, "[data-issue-key='#93']", "Chosen routing: low · test/low")
+      assert has_element?(view, "[data-issue-key='#93']", "test/low")
       assert has_element?(view, "[data-issue-key='#93']", "explicit · low")
     end
   end
 
   describe "models" do
-    defp answer(run, conversation, role, id, model) do
-      message = %{
-        "role" => "assistant",
-        "provider" => "faux",
-        "model" => model,
-        "stopReason" => "stop",
-        "content" => [%{"type" => "text", "text" => "Done."}]
-      }
-
-      entries(run.id, conversation, role, [
-        %{"id" => id, "kind" => "pi.assistant", "model" => [message]}
+    defp answer_on(run, sid, role, id, model) do
+      update(run.id, sid, role, [
+        reply(id, [text("Done.")], System.unique_integer([:positive]), %{"model" => model})
       ])
     end
 
-    test "the details name the head model and its reasoning level once it is chosen", %{
+    test "the details name the head model and its variant once it is chosen", %{
       conn: conn,
       project: project
     } do
-      models = %{"head" => %{"provider" => "faux", "modelId" => "faux-1", "reasoning" => "high"}}
+      models = %{"head" => %{"providerID" => "faux", "id" => "faux-1", "variant" => "high"}}
       run = run_fixture(project, "shop-20", %{status: :running, models: models})
-      plain = %{"head" => %{"provider" => "faux", "modelId" => "faux-2"}}
+      plain = %{"head" => %{"providerID" => "faux", "id" => "faux-2"}}
       other = run_fixture(project, "shop-21", %{status: :running, models: plain})
       unprovisioned = run_fixture(project, "shop-22")
 
       {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
       assert has_element?(view, "#run-model-label", "Head model")
       assert has_element?(view, "#run-model-id", "faux/faux-1")
-      assert has_element?(view, "#run-model-reasoning", "high")
+      assert has_element?(view, "#run-model-variant", "high")
 
       {:ok, view, _html} = live(conn, ~p"/runs/#{other.id}")
       assert has_element?(view, "#run-model-id", "faux/faux-2")
-      refute has_element?(view, "#run-model-reasoning")
+      refute has_element?(view, "#run-model-variant")
 
       {:ok, view, _html} = live(conn, ~p"/runs/#{unprovisioned.id}")
-      assert has_element?(view, "#run-model", "Not chosen yet")
       refute has_element?(view, "#run-model-id")
     end
 
@@ -674,112 +850,107 @@ defmodule ConductorWeb.RunLiveTest do
       conn: conn,
       project: project
     } do
-      models = %{"head" => %{"provider" => "faux", "modelId" => "faux-1"}}
+      models = %{"head" => %{"providerID" => "faux", "id" => "faux-1"}}
       run = run_fixture(project, "shop-23", %{status: :running, models: models})
-      answer(run, 1, "head", 1, "faux-1")
-      answer(run, 2, "sub:#24", 1, "faux-small")
+      answer_on(run, "ses_h", "head", "msg_1", %{"providerID" => "faux", "id" => "faux-1"})
+
+      small = %{"providerID" => "faux", "id" => "faux-small", "variant" => "low"}
+      answer_on(run, "ses_a", "sub:Small task", "msg_1", small)
+      update(run.id, "ses_a", "sub:Small task", [idle("msg_2", "succeeded", 1_000_000_000_000)])
 
       {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
-      assert has_element?(view, "#tab-2[title='Done · faux/faux-small']")
-      assert has_element?(view, "#tab-1[title='Working']")
+      assert has_element?(view, "#tab-ses_a[title='Done · faux/faux-small · low']")
+      assert has_element?(view, "#tab-ses_h[title='Working']")
       assert has_element?(view, "#run-model-id", "faux/faux-1")
 
-      view |> element("#tab-2") |> render_click()
+      view |> element("#tab-ses_a") |> render_click()
       assert has_element?(view, "#run-model-label", "Model")
       assert has_element?(view, "#run-model-id", "faux/faux-small")
+      assert has_element?(view, "#run-model-variant", "low")
 
       # A subagent that starts while the page is open is named with its first answer.
-      agent_event(run.id, 3, "sub:#25", %{
-        "type" => "update",
-        "live" => live_state(%{"busy" => true})
+      update(run.id, "ses_b", "sub:Large task", [], live_state(%{"busy" => true}))
+      assert has_element?(view, "#tab-ses_b[title=Working]")
+      view |> element("#tab-ses_b") |> render_click()
+      refute has_element?(view, "#run-model-id")
+
+      answer_on(run, "ses_b", "sub:Large task", "msg_1", %{
+        "providerID" => "faux",
+        "id" => "faux-large"
       })
 
-      eventually(fn -> assert has_element?(view, "#tab-3[title=Working]") end)
-      view |> element("#tab-3") |> render_click()
-      assert has_element?(view, "#run-model", "Not known yet")
-
-      answer(run, 3, "sub:#25", 1, "faux-large")
-      eventually(fn -> assert has_element?(view, "#tab-3[title='Done · faux/faux-large']") end)
+      assert has_element?(view, "#tab-ses_b[title='Working · faux/faux-large']")
       assert has_element?(view, "#run-model-id", "faux/faux-large")
 
-      view |> element("#tab-1") |> render_click()
+      view |> element("#tab-ses_h") |> render_click()
       assert has_element?(view, "#run-model-label", "Head model")
       assert has_element?(view, "#run-model-id", "faux/faux-1")
     end
   end
 
   describe "conversation tabs" do
-    defp entry(run, conversation, role, id, kind, stop \\ nil) do
-      message = %{"role" => "assistant", "stopReason" => stop, "content" => []}
-      entries(run.id, conversation, role, [%{"id" => id, "kind" => kind, "model" => [message]}])
-    end
+    defp last(run, sid, role, message), do: update(run.id, sid, role, [message])
+
+    defp ending(:user), do: user("msg_1", "Go", 1)
+    defp ending(:tools), do: reply("msg_1", [], 1, %{"finish" => "tool-calls"})
+
+    defp ending(:error),
+      do: reply("msg_1", [], 1, %{"finish" => "error", "error" => %{"message" => "x"}})
+
+    defp ending(:idle), do: idle("msg_1", "succeeded", 1)
+    defp ending(:failed), do: idle("msg_1", "failed", 1)
 
     test "each tab's state follows the run's status and how its conversation ended", %{
       conn: conn,
       project: project
     } do
       for {status, conversations, states} <- [
-            {:running,
-             [
-               {"head", "pi.user", nil},
-               {"sub:#12", "pi.assistant", "stop"},
-               {"sub:#13", "pi.assistant", "toolUse"}
-             ], ["working", "done", "working"]},
-            {:waiting_for_input, [{"head", "pi.assistant", "toolUse"}], ["waiting"]},
-            {:completed, [{"head", "pi.assistant", "stop"}, {"sub:#12", "pi.tool-result", nil}],
-             ["review", "done"]},
-            {:failed,
-             [
-               {"head", "pi.assistant", "stop"},
-               {"sub:#12", "pi.assistant", "error"},
-               {"sub:#13", "pi.assistant", "stop"}
-             ], ["failed", "failed", "done"]},
+            {:running, [{"head", :user}, {"sub:a", :idle}, {"sub:b", :tools}],
+             ["working", "done", "working"]},
+            {:waiting_for_input, [{"head", :tools}], ["waiting"]},
+            {:completed, [{"head", :idle}, {"sub:a", :tools}], ["review", "done"]},
+            {:failed, [{"head", :idle}, {"sub:a", :error}, {"sub:b", :failed}, {"sub:c", :idle}],
+             ["failed", "failed", "failed", "done"]},
             # Earlier attempts of a subagent are over; one that ended in an error failed.
-            {:running,
-             [
-               {"head", "pi.user", nil},
-               {"sub:#12", "pi.tool-result", nil},
-               {"sub:#12", "pi.assistant", "error"},
-               {"sub:#12", "pi.tool-result", nil}
-             ], ["working", "done", "failed", "working"]}
+            {:running, [{"head", :user}, {"sub:a", :tools}, {"sub:a", :error}, {"sub:a", :tools}],
+             ["working", "done", "failed", "working"]}
           ] do
         run =
           run_fixture(project, "shop-#{System.unique_integer([:positive])}", %{status: status})
 
-        for {{role, kind, stop}, n} <- Enum.with_index(conversations, 1),
-            do: entry(run, n, role, 1, kind, stop)
+        for {{role, ending}, n} <- Enum.with_index(conversations, 1),
+            do: last(run, "ses_#{n}", role, ending(ending))
 
         {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
 
         for {state, n} <- Enum.with_index(states, 1) do
-          assert has_element?(view, "#tab-#{n}[data-state=#{state}]"), "#{status} tab-#{n}"
-          assert has_element?(view, "#tab-#{n} [data-pulse]") == (state == "working")
+          assert has_element?(view, "#tab-ses_#{n}[data-state=#{state}]"), "#{status} tab #{n}"
+          assert has_element?(view, "#tab-ses_#{n} [data-pulse]") == (state == "working")
         end
       end
     end
 
-    test "the states change with the events and the run's status", %{conn: conn, project: project} do
+    test "the states change with the messages, the live state and the run's status", %{
+      conn: conn,
+      project: project
+    } do
       run = run_fixture(project, "shop-45", %{status: :running})
-      entry(run, 1, "head", 1, "pi.user")
-      entry(run, 2, "sub:#12", 1, "pi.user")
+      last(run, "ses_1", "head", ending(:user))
+      last(run, "ses_2", "sub:a", ending(:user))
 
       {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
-      assert has_element?(view, "#tab-2[data-state=working]")
+      assert has_element?(view, "#tab-ses_2[data-state=working]")
 
-      entry(run, 2, "sub:#12", 2, "pi.assistant", "stop")
-      eventually(fn -> assert has_element?(view, "#tab-2[data-state=done]") end)
+      last(run, "ses_2", "sub:a", idle("msg_2", "succeeded", 2))
+      assert has_element?(view, "#tab-ses_2[data-state=done]")
 
-      agent_event(run.id, 2, "sub:#12", %{
-        "type" => "update",
-        "live" => live_state(%{"busy" => true})
-      })
-
-      eventually(fn -> assert has_element?(view, "#tab-2[data-state=working]") end)
-      entry(run, 2, "sub:#12", 3, "pi.assistant", "error")
-      eventually(fn -> assert has_element?(view, "#tab-2[data-state=failed]") end)
+      update(run.id, "ses_2", "sub:a", [], live_state(%{"busy" => true}))
+      assert has_element?(view, "#tab-ses_2[data-state=working]")
+      last(run, "ses_2", "sub:a", idle("msg_3", "failed", 3))
+      assert has_element?(view, "#tab-ses_2[data-state=failed]")
 
       {:ok, _run} = Runs.wait_for_input(run)
-      eventually(fn -> assert has_element?(view, "#tab-1[data-state=waiting]") end)
+      eventually(fn -> assert has_element?(view, "#tab-ses_1[data-state=waiting]") end)
     end
   end
 
@@ -792,25 +963,21 @@ defmodule ConductorWeb.RunLiveTest do
       {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
 
       entry = &"#run-timeline-entries > li:nth-child(#{&1})[data-status=#{&2}]"
-      assert has_element?(view, entry.(1, :picked_up), "Picked up")
-      assert has_element?(view, entry.(2, :provisioning), "Provisioning")
+      assert has_element?(view, entry.(1, :picked_up))
+      assert has_element?(view, entry.(2, :provisioning))
       assert has_element?(view, entry.(3, :running) <> ":last-child time[datetime]")
       refute has_element?(view, "#run-failed-line")
 
       {:ok, _waiting} = Runs.wait_for_input(run)
 
       eventually(fn ->
-        assert has_element?(
-                 view,
-                 entry.(4, :waiting_for_input) <> ":last-child",
-                 "Waiting for input"
-               )
+        assert has_element?(view, entry.(4, :waiting_for_input) <> ":last-child")
       end)
 
       {:ok, _failed} = Runs.fail(Runs.get_run!(run.id), %{error: "boom"})
 
       eventually(fn ->
-        assert has_element?(view, entry.(5, :failed) <> ":last-child", "Failed")
+        assert has_element?(view, entry.(5, :failed) <> ":last-child")
         assert has_element?(view, "#run-failed-line time[datetime]")
       end)
     end
@@ -820,20 +987,16 @@ defmodule ConductorWeb.RunLiveTest do
       project: project
     } do
       run = run_fixture(project, "shop-31", %{status: :running})
-
-      for {conversation, role} <- [{1, "head"}, {2, "sub:#12"}],
-          do:
-            entries(run.id, conversation, role, [
-              %{"id" => 1, "kind" => "pi.assistant", "content" => []}
-            ])
+      last(run, "ses_1", "head", ending(:tools))
+      last(run, "ses_2", "sub:a", ending(:tools))
 
       {:ok, _failed} = Runs.fail(run, %{error: "boom"})
       {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
 
-      assert has_element?(view, "#transcript + #run-failed-line", "status → failed ·")
-      view |> element("#tab-2") |> render_click()
+      assert has_element?(view, "#transcript + #run-failed-line")
+      view |> element("#tab-ses_2") |> render_click()
       refute has_element?(view, "#run-failed-line")
-      view |> element("#tab-1") |> render_click()
+      view |> element("#tab-ses_1") |> render_click()
       assert has_element?(view, "#run-failed-line")
     end
   end

@@ -62,13 +62,26 @@ defmodule ConductorWeb.CoreComponents do
   @doc """
   Renders an input with label and error messages, from a `Phoenix.HTML.FormField` or explicit attributes. The type
   `select` renders a `<select>` with `options` (see `Phoenix.HTML.Form.options_for_select/2`).
+
+  A choice is a `radio` with its `value`, or a `checkbox` with a `checked_value` (one of several, named `name[]`):
+  a row with the label and an optional `description`, without the checkbox's hidden `false`.
   """
   attr :id, :any, default: nil
   attr :name, :any
   attr :label, :string, default: nil
   attr :value, :any
 
-  attr :type, :string, default: "text", values: ~w(checkbox number select text textarea)
+  attr :type, :string,
+    default: "text",
+    values: ~w(checkbox number password radio select text textarea)
+
+  attr :checked_value, :string,
+    default: nil,
+    doc: "the value a checkbox of several sends when checked"
+
+  attr :description, :string,
+    default: nil,
+    doc: "a line under the label of a radio or checkbox choice"
 
   attr :field, Phoenix.HTML.FormField,
     doc: "a form field struct retrieved from the form, for example: @form[:email]"
@@ -76,7 +89,8 @@ defmodule ConductorWeb.CoreComponents do
   attr :errors, :list, default: []
   attr :prompt, :string, default: nil, doc: "the prompt for select inputs"
   attr :options, :list, doc: "the options to pass to Phoenix.HTML.Form.options_for_select/2"
-  attr :rest, :global, include: ~w(disabled form max min placeholder rows step)
+  attr :class, :any, default: nil, doc: "the checkbox's classes, instead of the default ones"
+  attr :rest, :global, include: ~w(autocomplete disabled form list max min placeholder rows step)
 
   def input(%{field: %Phoenix.HTML.FormField{} = field} = assigns) do
     errors = if Phoenix.Component.used_input?(field), do: field.errors, else: []
@@ -87,6 +101,43 @@ defmodule ConductorWeb.CoreComponents do
     |> assign_new(:name, fn -> field.name end)
     |> assign_new(:value, fn -> field.value end)
     |> input()
+  end
+
+  def input(%{type: type} = assigns)
+      when type == "radio" or
+             (type == "checkbox" and is_binary(:erlang.map_get(:checked_value, assigns))) do
+    assigns =
+      assigns
+      |> assign_new(:checked, fn -> false end)
+      |> assign(
+        :choice_value,
+        if(type == "radio", do: assigns[:value], else: assigns.checked_value)
+      )
+      |> assign(
+        :default_class,
+        if(type == "radio", do: "radio radio-xs", else: "checkbox checkbox-xs")
+      )
+
+    ~H"""
+    <label
+      for={@id}
+      class="flex cursor-pointer items-start gap-2 rounded-field px-1.5 py-1 transition-colors hover:bg-base-200"
+    >
+      <input
+        type={@type}
+        id={@id}
+        name={@name}
+        value={@choice_value}
+        checked={@checked}
+        class={["mt-0.5", @class || @default_class]}
+        {@rest}
+      />
+      <span class="min-w-0 text-[13px]">
+        <span class="block">{@label}</span>
+        <span :if={@description} class="block text-xs text-fg-secondary">{@description}</span>
+      </span>
+    </label>
+    """
   end
 
   def input(%{type: "checkbox"} = assigns) do
@@ -112,7 +163,7 @@ defmodule ConductorWeb.CoreComponents do
             name={@name}
             value="true"
             checked={@checked}
-            class="checkbox checkbox-xs"
+            class={@class || "checkbox checkbox-xs"}
             {@rest}
           />{@label}
         </span>

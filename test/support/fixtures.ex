@@ -42,7 +42,7 @@ defmodule Conductor.Fixtures do
   def settings_fixture(attrs \\ %{}) do
     attrs =
       Enum.into(attrs, %{
-        models: %{"head" => %{"provider" => "faux", "modelId" => "faux-1"}},
+        models: %{"head" => %{"providerID" => "faux", "id" => "faux-1"}},
         max_concurrent: 3
       })
 
@@ -268,27 +268,25 @@ defmodule Conductor.Fixtures do
   end
 
   @doc """
-  Starts the runner (the fake one), Jobs, Coordinator and Poller like the application does. Workspaces go to
-  `dir`; GitHub stubs are shared with every process.
+  Starts the runner (against `Conductor.FakeOpenCode`), Jobs, Coordinator and Poller like the application does.
+  Workspaces go to `dir`; GitHub stubs are shared with every process.
   """
-  def start_workers(dir, runner_env \\ []) do
+  def start_workers(dir, fake_opts \\ []) do
     Application.put_env(:conductor, :workspace_root, Path.join(dir, "workspaces"))
-    config = Application.get_env(:conductor, Conductor.Runner)
-    Application.put_env(:conductor, Conductor.Runner, Keyword.put(config, :env, runner_env))
-    ExUnit.Callbacks.on_exit(fn -> Application.put_env(:conductor, Conductor.Runner, config) end)
-    Req.Test.set_req_test_to_shared()
+    Conductor.FakeOpenCode.start(fake_opts)
     start_supervised!(Conductor.Application.workers_spec())
+
+    # The Coordinator reconciles and pumps right after it starts; let it finish before the test inserts runs.
+    _ = :sys.get_state(Conductor.Coordinator)
+    :ok
   end
 
   @doc """
-  Waits until the runner has the run. A run is `:running` before its provisioning job sends `start_run`, so a
-  command for the run right after that update can reach the runner first.
+  Waits until the runner has the run. A run is `:running` before its provisioning job starts it, so a command for
+  the run right after that update can reach the runner first.
   """
   def await_runner_run(run_id) do
-    eventually(fn ->
-      assert {:ok, %{"runs" => runs}} = Conductor.Runner.call(%{type: "sync"})
-      assert Enum.any?(runs, &(&1["run_id"] == run_id))
-    end)
+    eventually(fn -> assert Map.has_key?(Conductor.OpenCode.Runner.runs(), run_id) end)
   end
 
   @doc "Retries `fun` until it stops raising, for state that settles in another OS process."

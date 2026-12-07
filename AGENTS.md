@@ -223,6 +223,7 @@ custom classes must fully style the input
   - resetting stream with new items - `stream(socket, :messages, [new_msg], reset: true)` (e.g. for filtering items)
   - prepend to stream - `stream(socket, :messages, [new_msg], at: -1)`
   - deleting items - `stream_delete(socket, :messages, msg)`
+- Small, bounded lists that the LiveView also reads in code, or that fill a `<select>`'s options (the providers on `/config`, the model choices, a turn's few running outputs), may stay plain assigns: a stream cannot be read back or render options. Say why in a comment where it is assigned
 
 - When using the `stream/3` interfaces in the LiveView, the LiveView template must 1) always set `phx-update="stream"` on the parent element, with a DOM id on the parent element like `id="messages"` and 2) consume the `@streams.stream_name` collection and use the id as the DOM id for each child. For a call like `stream(socket, :messages, [new_msg])` in the LiveView, the template would be:
 

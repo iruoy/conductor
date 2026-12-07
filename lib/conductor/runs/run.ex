@@ -151,6 +151,7 @@ defmodule Conductor.Runs.Run do
     update :settle do
       accept [:outcome, :summary, :error]
       change transition_state(:handing_off)
+      change Conductor.Runs.Changes.WithdrawOpenQuestions
     end
 
     update :complete do
@@ -190,11 +191,13 @@ defmodule Conductor.Runs.Run do
       accept []
       change set_attribute(:error, "aborted")
       change transition_state(:failed)
+      change Conductor.Runs.Changes.WithdrawOpenQuestions
     end
 
     update :fail do
       accept [:error]
       change transition_state(:failed)
+      change Conductor.Runs.Changes.WithdrawOpenQuestions
     end
   end
 
@@ -223,8 +226,9 @@ defmodule Conductor.Runs.Run do
     attribute :error, :string, public?: true, constraints: [trim?: false]
     attribute :pr_url, :string, public?: true, constraints: [trim?: false]
 
-    # The model choices the runner got in `start_run`, by role (`head`, `low`, `medium`, `high`), each
-    # `%{"provider" => _, "modelId" => _, "reasoning" => _}`; set when the run is provisioned.
+    # The models the runner got in `start_run`, by role (`head`, `low`, `medium`, `high`), each an opencode model
+    # reference `%{"providerID" => _, "id" => _}` with `"variant"` when one was chosen; set when the run is
+    # provisioned.
     attribute :models, :map, public?: true
     attribute :classifications, :map, public?: true
     create_timestamp :inserted_at, type: :utc_datetime
@@ -247,4 +251,10 @@ defmodule Conductor.Runs.Run do
   def terminal_statuses, do: @terminal
   def terminal?(%__MODULE__{status: status}), do: status in @terminal
   def id_for(issue_key, attempt), do: "#{issue_key}-#{attempt}"
+
+  @doc "The run's issue and its sub-issues, as the snapshot taken when the run was queued has them."
+  def issues(%__MODULE__{issue_snapshot: snapshot}) do
+    snapshot = snapshot || %{}
+    [snapshot | snapshot["subtasks"] || []]
+  end
 end

@@ -1,6 +1,7 @@
 defmodule ConductorWeb.ConfigLive do
   use ConductorWeb, :live_view
-  alias Conductor.{Config, GitHub, Runner}
+  alias Conductor.{Config, GitHub}
+  alias Conductor.OpenCode.{Integrations, Runner}
   alias Conductor.Config.{Project, Repository, Settings}
   alias AshPhoenix.Form
 
@@ -10,12 +11,17 @@ defmodule ConductorWeb.ConfigLive do
 
     {:ok,
      socket
-     |> assign(page_title: "Config", models: [], models_error: nil, model_defaults: %{})
+     # Plain assigns, not streams: the models fill `<select>` options, and the providers (a few dozen) are read
+     # again to build the connect form.
+     |> assign(page_title: "Config", models: [], decision_models: [], models_error: nil)
      |> assign_settings(settings)
+     |> assign(integrations: [], integrations_error: nil, connect_form: nil, attempt: nil)
+     |> assign(sign_in_timer: nil)
      |> assign(repo_form: nil, github_repos: nil, github_repos_error: nil)
      |> assign(project_form: nil, github_projects: nil, github_projects_error: nil)
      |> load_lists()
-     |> load_models()}
+     |> load_models()
+     |> load_integrations()}
   end
 
   @impl true
@@ -28,7 +34,7 @@ defmodule ConductorWeb.ConfigLive do
           <header class="flex h-11 items-center gap-3 border-b border-base-300 px-4">
             <h2 class="text-sm font-semibold">Settings</h2>
             <p class="min-w-0 flex-1 truncate text-fg-secondary">
-              Models per task complexity and run limits
+              Models per task complexity, size suggestions and run limits
             </p>
             <button
               type="submit"
@@ -52,7 +58,7 @@ defmodule ConductorWeb.ConfigLive do
               class="flex items-center gap-2 rounded-md bg-chip-warning-bg px-3 py-1.5 text-chip-warning-fg"
             >
               <.icon name="hero-exclamation-triangle" class="size-4 shrink-0" />
-              <span>Could not list models from the runner (<span class="font-mono">{@models_error}</span>); showing the saved choices only.</span>
+              <span>Could not list models from opencode (<span class="font-mono">{@models_error}</span>); showing the saved choices only.</span>
             </div>
             <div class="grid gap-x-3 gap-y-2 sm:grid-cols-2 xl:grid-cols-4">
               <div :for={{role, model_form} <- @model_forms} class="flex items-end gap-2">
@@ -66,19 +72,18 @@ defmodule ConductorWeb.ConfigLive do
                     prompt={if role == "head", do: "Choose a model", else: "Same as head"}
                   />
                 </div>
-                <div class="w-24 shrink-0">
+                <div
+                  :if={variants(@models, @model_choices[role]) != []}
+                  id={"variant-field-#{role}"}
+                  class="w-24 shrink-0"
+                >
                   <.input
                     type="select"
-                    id={"reasoning-#{role}"}
-                    field={model_form[:reasoning]}
-                    label="Reasoning"
-                    value={reasoning_value(@model_defaults, @model_choices[role])}
-                    options={reasoning_options(@models, @model_choices[role])}
-                    prompt={
-                      if reasoning_value(@model_defaults, @model_choices[role]),
-                        do: nil,
-                        else: "default"
-                    }
+                    id={"variant-#{role}"}
+                    field={model_form[:variant]}
+                    label="Variant"
+                    options={variants(@models, @model_choices[role])}
+                    prompt="default"
                   />
                 </div>
               </div>
@@ -94,9 +99,27 @@ defmodule ConductorWeb.ConfigLive do
                 type="number"
                 label="Prune workspaces after (days)"
               />
+              <div class="sm:col-span-2">
+                <.input
+                  type="select"
+                  id="classifier-model"
+                  field={@settings_form[:classifier_model]}
+                  value={@classifier_choice}
+                  label="Size suggestions model (decision models)"
+                  options={model_options(@decision_models, @classifier_choice)}
+                  prompt="Off"
+                />
+              </div>
             </div>
           </.form>
         </section>
+
+        <ConductorWeb.ProviderComponents.providers_section
+          integrations={@integrations}
+          integrations_error={@integrations_error}
+          connect_form={@connect_form}
+          attempt={@attempt}
+        />
 
         <section id="repos-section" class="rounded-lg border border-base-300 bg-base-100">
           <header class="flex h-11 items-center gap-2 px-4">
@@ -435,28 +458,24 @@ defmodule ConductorWeb.ConfigLive do
   def handle_event("change_settings", %{"settings" => params} = event, socket) do
     choices = params["models"] || %{}
 
-    # A newly chosen model starts at its own default reasoning level.
+    # A newly chosen model starts at its own default variant.
     choices =
       case event["_target"] do
         ["settings", "models", role, "model"] when is_map_key(choices, role) ->
-          Map.update!(choices, role, &Map.put(&1, "reasoning", nil))
+          Map.update!(choices, role, &Map.put(&1, "variant", nil))
 
         _ ->
           choices
       end
 
-    models = decode_models(choices)
-    attrs = Map.put(params, "models", models)
+    attrs = settings_attrs(params, choices)
     form = Form.validate(socket.assigns.settings_form, attrs)
 
-    {:noreply,
-     socket
-     |> load_model_defaults(models)
-     |> assign_settings_form(form, choices)}
+    {:noreply, assign_settings_form(socket, form, choices)}
   end
 
   def handle_event("save_settings", %{"settings" => params}, socket) do
-    attrs = Map.put(params, "models", decode_models(params["models"] || %{}))
+    attrs = settings_attrs(params, params["models"] || %{})
 
     case Form.submit(socket.assigns.settings_form, params: attrs) do
       {:ok, settings} ->
@@ -465,6 +484,102 @@ defmodule ConductorWeb.ConfigLive do
 
       {:error, form} ->
         {:noreply, assign_settings_form(socket, form, params["models"])}
+    end
+  end
+
+  ## Providers
+
+  def handle_event("new_connection", _params, socket),
+    do: {:noreply, assign(socket, connect_form: to_form(%{}, as: :connect))}
+
+  def handle_event("cancel_connection", _params, socket),
+    do: {:noreply, assign(socket, connect_form: nil)}
+
+  # The key is left out of what the form keeps: it is only read when the form is sent.
+  def handle_event("change_connection", %{"connect" => params} = event, socket) do
+    params =
+      case event["_target"] do
+        ["connect", "integration"] -> Map.take(params, ["integration"])
+        _ -> Map.delete(params, "api_key")
+      end
+
+    {:noreply, assign(socket, connect_form: to_form(params, as: :connect))}
+  end
+
+  def handle_event("connect", %{"connect" => params}, socket) do
+    form = to_form(Map.delete(params, "api_key"), as: :connect)
+
+    case ConductorWeb.ProviderComponents.chosen(socket.assigns.integrations, form) do
+      %{integration: integration, method: method} when not is_nil(method) ->
+        name = integration["name"]
+
+        case Integrations.connect(integration["id"], method, params["fields"], params["api_key"]) do
+          :ok ->
+            {:noreply, connected(socket, name)}
+
+          {:oauth, attempt} ->
+            send(self(), :poll_sign_in)
+
+            {:noreply,
+             assign(socket,
+               attempt: %{
+                 integration: integration["id"],
+                 name: name,
+                 data: attempt,
+                 form: to_form(%{}, as: :sign_in)
+               }
+             )}
+
+          {:error, reason} ->
+            {:noreply,
+             socket
+             |> assign(connect_form: form)
+             |> put_flash(:error, "Could not connect #{name}: #{Reason.text(reason)}")}
+        end
+
+      _ ->
+        {:noreply, put_flash(socket, :error, "Choose a provider and how to log in")}
+    end
+  end
+
+  def handle_event(
+        "complete_sign_in",
+        %{"sign_in" => %{"code" => code}},
+        %{assigns: %{attempt: attempt}} = socket
+      )
+      when not is_nil(attempt) do
+    case Integrations.complete_oauth(
+           attempt.integration,
+           attempt.data["attemptID"],
+           String.trim(code)
+         ) do
+      :ok ->
+        send(self(), :poll_sign_in)
+        {:noreply, socket}
+
+      {:error, reason} ->
+        {:noreply,
+         put_flash(socket, :error, "The sign-in did not go through: #{Reason.text(reason)}")}
+    end
+  end
+
+  # A code sent again after the sign-in ended, by a second click or one that crossed the last poll.
+  def handle_event("complete_sign_in", _params, socket), do: {:noreply, socket}
+
+  def handle_event("cancel_sign_in", _params, %{assigns: %{attempt: attempt}} = socket) do
+    if attempt, do: Integrations.cancel_oauth(attempt.integration, attempt.data["attemptID"])
+    {:noreply, socket |> stop_polling() |> assign(attempt: nil)}
+  end
+
+  def handle_event("remove_connection", %{"id" => id}, socket) do
+    case Integrations.remove(id) do
+      :ok ->
+        {:noreply,
+         socket |> load_integrations() |> load_models() |> put_flash(:info, "Login removed")}
+
+      {:error, reason} ->
+        {:noreply,
+         put_flash(socket, :error, "Could not remove the login: #{Reason.text(reason)}")}
     end
   end
 
@@ -562,7 +677,71 @@ defmodule ConductorWeb.ConfigLive do
     end
   end
 
+  # A sign-in in the browser is asked after every two seconds until it is finished, failed or cancelled. Each poll
+  # replaces the one that was due, so a poll asked for in between (a code was sent) starts no second loop.
+  @impl true
+  def handle_info(:poll_sign_in, %{assigns: %{attempt: nil}} = socket),
+    do: {:noreply, stop_polling(socket)}
+
+  def handle_info(:poll_sign_in, %{assigns: %{attempt: attempt}} = socket) do
+    socket = stop_polling(socket)
+
+    case Integrations.oauth_status(attempt.integration, attempt.data["attemptID"]) do
+      :pending ->
+        {:noreply, poll_again(socket)}
+
+      {:unknown, reason} ->
+        if Integrations.expired?(attempt.data) do
+          {:noreply,
+           socket
+           |> assign(attempt: nil)
+           |> put_flash(:error, "Signing in to #{attempt.name} expired: #{Reason.text(reason)}")}
+        else
+          {:noreply, poll_again(socket)}
+        end
+
+      :complete ->
+        {:noreply, connected(socket, attempt.name)}
+
+      {:failed, message} ->
+        {:noreply,
+         socket
+         |> assign(attempt: nil)
+         |> put_flash(:error, "Signing in to #{attempt.name} failed: #{message}")}
+    end
+  end
+
   ## Helpers
+
+  defp poll_again(socket),
+    do: assign(socket, sign_in_timer: Process.send_after(self(), :poll_sign_in, 2_000))
+
+  defp stop_polling(%{assigns: %{sign_in_timer: nil}} = socket), do: socket
+
+  defp stop_polling(socket) do
+    Process.cancel_timer(socket.assigns.sign_in_timer)
+    assign(socket, sign_in_timer: nil)
+  end
+
+  # A provider just connected: its models are offered right away.
+  defp connected(socket, name) do
+    socket
+    |> assign(connect_form: nil, attempt: nil)
+    |> load_integrations()
+    |> load_models()
+    |> put_flash(:info, "#{name} connected")
+  end
+
+  defp load_integrations(socket) do
+    if connected?(socket) do
+      case Integrations.list() do
+        {:ok, integrations} -> assign(socket, integrations: integrations, integrations_error: nil)
+        {:error, reason} -> assign(socket, integrations_error: Reason.text(reason))
+      end
+    else
+      socket
+    end
+  end
 
   defp assign_settings(socket, settings) do
     socket
@@ -594,7 +773,7 @@ defmodule ConductorWeb.ConfigLive do
           (choices || %{})[role] ||
             %{
               "model" => model_value(choice),
-              "reasoning" => choice["reasoning"]
+              "variant" => choice["variant"]
             }
 
         {role, to_form(params, as: "#{form[:models].name}[#{role}]", id: "model-choice-#{role}")}
@@ -602,23 +781,33 @@ defmodule ConductorWeb.ConfigLive do
 
     assign(socket,
       settings_form: form,
+      classifier_choice: model_value(Form.value(form, :classifier_model)),
       model_forms: model_forms,
       model_choices: if(choices, do: decode_models(choices), else: models)
     )
   end
 
+  # The settings the form's selects stand for: `provider/model` becomes a model reference.
+  defp settings_attrs(params, choices) do
+    params
+    |> Map.put("models", decode_models(choices))
+    |> Map.put("classifier_model", decode_model(params["classifier_model"]))
+  end
+
+  defp decode_model(value) do
+    case String.split(value || "", "/", parts: 2) do
+      [provider, id] when provider != "" and id != "" -> %{"providerID" => provider, "id" => id}
+      _ -> nil
+    end
+  end
+
   defp decode_models(choices) do
     models =
       for {role, choice} <- choices, into: %{} do
-        value = choice["model"] || ""
-
         model =
-          case String.split(value, "/", parts: 2) do
-            [provider, id] ->
-              %{"provider" => provider, "modelId" => id, "reasoning" => choice["reasoning"]}
-
-            _ ->
-              %{}
+          case decode_model(choice["model"]) do
+            nil -> %{}
+            model -> Map.put(model, "variant", choice["variant"])
           end
 
         {role, model}
@@ -628,54 +817,14 @@ defmodule ConductorWeb.ConfigLive do
     models
   end
 
-  # The runner's entry for a model choice: its reasoning levels and default come from there.
-  defp listed_model(_models, nil), do: nil
+  # The variants a choice can take: the listed model's own, plus a saved one that is no longer listed.
+  defp variants(_models, nil), do: []
 
-  defp listed_model(models, choice) do
-    Enum.find(models, &(&1["provider"] == choice["provider"] and &1["id"] == choice["modelId"]))
-  end
+  defp variants(models, choice) do
+    listed =
+      Enum.find(models, &(&1["providerID"] == choice["providerID"] and &1["id"] == choice["id"]))
 
-  # The level of a choice: the saved one, or else the model's default when the provider tells it.
-  defp reasoning_value(_defaults, nil), do: nil
-
-  defp reasoning_value(defaults, choice),
-    do: choice["reasoning"] || defaults[model_value(choice)]
-
-  # Asks the runner for the default level of every chosen model that has no level yet.
-  defp load_model_defaults(socket, choices) do
-    wanted =
-      for {_role, choice} <- choices,
-          choice["reasoning"] in [nil, ""],
-          not is_map_key(socket.assigns.model_defaults, model_value(choice)),
-          do: choice
-
-    # Side by side, so the page waits for the slowest answer rather than for all of them in turn.
-    defaults =
-      wanted
-      |> Enum.uniq_by(&model_value/1)
-      |> Task.async_stream(
-        fn choice ->
-          command = %{
-            type: "model_default",
-            provider: choice["provider"],
-            model_id: choice["modelId"]
-          }
-
-          case Runner.call(command, 15_000) do
-            {:ok, level} -> {model_value(choice), level}
-            {:error, _reason} -> {model_value(choice), nil}
-          end
-        end,
-        timeout: :infinity
-      )
-      |> Enum.into(socket.assigns.model_defaults, fn {:ok, default} -> default end)
-
-    assign(socket, model_defaults: defaults)
-  end
-
-  defp reasoning_options(models, choice) do
-    levels = (listed_model(models, choice) || %{})["levels"] || []
-    Enum.uniq(levels ++ List.wrap((choice || %{})["reasoning"])) -- [""]
+    Enum.uniq(((listed || %{})["variants"] || []) ++ List.wrap(choice["variant"])) -- [""]
   end
 
   defp load_lists(socket),
@@ -684,8 +833,11 @@ defmodule ConductorWeb.ConfigLive do
   # A new repository is chosen from the token account's repositories; an existing one is edited by hand.
   defp load_github_repos(%{assigns: %{repo: %Repository{id: nil}}} = socket) do
     case GitHub.repositories() do
-      {:ok, repos} -> assign(socket, github_repos: repos, github_repos_error: nil)
-      {:error, reason} -> assign(socket, github_repos: nil, github_repos_error: reason)
+      {:ok, repos} ->
+        assign(socket, github_repos: repos, github_repos_error: nil)
+
+      {:error, reason} ->
+        assign(socket, github_repos: nil, github_repos_error: Reason.text(reason))
     end
   end
 
@@ -703,7 +855,11 @@ defmodule ConductorWeb.ConfigLive do
         assign(socket, github_projects: projects, github_login: login, github_projects_error: nil)
 
       {:error, reason} ->
-        assign(socket, github_projects: nil, github_login: nil, github_projects_error: reason)
+        assign(socket,
+          github_projects: nil,
+          github_login: nil,
+          github_projects_error: Reason.text(reason)
+        )
     end
   end
 
@@ -752,27 +908,25 @@ defmodule ConductorWeb.ConfigLive do
 
   defp load_models(socket) do
     if connected?(socket) do
-      case Runner.call(%{type: "models"}, 15_000) do
-        {:ok, models} ->
-          socket
-          |> assign(models: models, models_error: nil)
-          |> load_model_defaults(socket.assigns.model_choices)
+      case Runner.models_by_type() do
+        {:ok, %{"chat" => models, "decision" => decision_models}} ->
+          assign(socket, models: models, decision_models: decision_models, models_error: nil)
 
         {:error, reason} ->
-          assign(socket, models_error: inspect(reason))
+          assign(socket, models_error: Reason.text(reason))
       end
     else
       socket
     end
   end
 
-  defp model_value(%{"provider" => provider, "modelId" => id}), do: "#{provider}/#{id}"
+  defp model_value(%{"providerID" => _, "id" => _} = model), do: model_id(model)
   defp model_value(_), do: nil
 
   defp model_options(models, saved) do
     options =
       models
-      |> Enum.group_by(& &1["provider"])
+      |> Enum.group_by(& &1["providerID"])
       |> Enum.sort_by(&elem(&1, 0))
       |> Enum.map(fn {provider, models} ->
         {provider,
