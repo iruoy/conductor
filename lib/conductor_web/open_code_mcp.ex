@@ -10,7 +10,7 @@ defmodule ConductorWeb.OpenCodeMCP do
   import Plug.Conn
 
   alias Conductor.{GitHub, Runs}
-  alias Conductor.OpenCode.{Runner, Server}
+  alias Conductor.OpenCode.{Client, Runner, Server}
 
   @tool %{
     name: "set_issue_status",
@@ -89,7 +89,7 @@ defmodule ConductorWeb.OpenCodeMCP do
 
     result =
       with run_id when is_binary(run_id) <-
-             Runner.run_of_session(session) ||
+             run_of(session) ||
                {:error, "This session does not belong to a Conductor run"},
            %{} = run <- Runs.get_run(run_id) || {:error, "Unknown run #{run_id}"},
            {:ok, number} <- integer(args["number"]),
@@ -127,6 +127,21 @@ defmodule ConductorWeb.OpenCodeMCP do
         {:ok, moved}
       end
     end
+  end
+
+  # The run a session works for. The runner learns of a subagent's session from an event it may not have handled
+  # yet when the subagent's first call comes: a session it does not know is looked up, through its parents.
+  defp run_of(session, hops \\ 3)
+  defp run_of(nil, _hops), do: nil
+
+  defp run_of(session, hops) do
+    Runner.run_of_session(session) ||
+      with true <- hops > 0,
+           {:ok, %{"parentID" => parent}} when is_binary(parent) <- Client.get_session(session) do
+        run_of(parent, hops - 1)
+      else
+        _ -> nil
+      end
   end
 
   # Only the run's own issue and its sub-issues: the agent has no business with the rest of the project.

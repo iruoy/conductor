@@ -40,6 +40,8 @@ defmodule ConductorWeb.OpenCodeMCPTest do
   end
 
   test "answers a call from a session outside any run with a tool error", %{conn: conn} do
+    Fake.start()
+
     call = %{
       jsonrpc: "2.0",
       id: 3,
@@ -76,6 +78,35 @@ defmodule ConductorWeb.OpenCodeMCPTest do
       }
     }
 
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}} =
+             json_response(rpc(conn, call), 200)
+
+    assert text =~ "not the issue of this run"
+  end
+
+  test "finds the run of a subagent's session the runner does not know yet", %{conn: conn} do
+    Fake.start()
+    start_supervised!({Runner, forward_to: self()})
+    run = run_fixture(project_fixture(), "shop-1", %{status: :running})
+    {:ok, _} = Runner.start_run(run.id, "/work", "Work [fake:hang]", %{})
+
+    # The subagent's session exists, but the runner has not handled its session.created event.
+    sub = %{"id" => "ses_sub1", "parentID" => Fake.head(run.id)}
+    Fake.update(&put_in(&1.sessions["ses_sub1"], sub))
+    assert Runner.run_of_session("ses_sub1") == nil
+
+    call = %{
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: %{
+        name: "set_issue_status",
+        arguments: %{number: 99, status: "Done"},
+        _meta: %{"ai.opencode/sessionID" => "ses_sub1"}
+      }
+    }
+
+    # The run is found: the call fails on the issue, not on the session.
     assert %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}} =
              json_response(rpc(conn, call), 200)
 
