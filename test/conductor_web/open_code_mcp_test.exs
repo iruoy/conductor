@@ -57,10 +57,41 @@ defmodule ConductorWeb.OpenCodeMCPTest do
     assert text =~ "does not belong to a Conductor run"
   end
 
-  test "closes a done sub-issue that is not in the project, without a status", %{conn: conn} do
+  test "refuses an issue that is neither the run's nor one of its sub-issues", %{conn: conn} do
     Fake.start()
     start_supervised!({Runner, forward_to: self()})
     run = run_fixture(project_fixture(), "shop-1", %{status: :running})
+    {:ok, _} = Runner.start_run(run.id, "/work", "Work [fake:hang]", %{})
+
+    Req.Test.stub(Conductor.GitHub, fn _conn -> flunk("must not reach GitHub") end)
+
+    call = %{
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: %{
+        name: "set_issue_status",
+        arguments: %{number: 99, status: "Done"},
+        _meta: %{"ai.opencode/sessionID" => Fake.head(run.id)}
+      }
+    }
+
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}} =
+             json_response(rpc(conn, call), 200)
+
+    assert text =~ "not the issue of this run"
+  end
+
+  test "closes a done sub-issue that is not in the project, without a status", %{conn: conn} do
+    Fake.start()
+    start_supervised!({Runner, forward_to: self()})
+
+    run =
+      run_fixture(project_fixture(), "shop-1", %{
+        status: :running,
+        issue_snapshot: snapshot("shop-1", "Fix the thing", %{"subtasks" => [snapshot("shop-5")]})
+      })
+
     {:ok, _} = Runner.start_run(run.id, "/work", "Work [fake:hang]", %{})
     test = self()
 

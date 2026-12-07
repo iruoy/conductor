@@ -93,6 +93,7 @@ defmodule ConductorWeb.OpenCodeMCP do
                {:error, "This session does not belong to a Conductor run"},
            %{} = run <- Runs.get_run(run_id) || {:error, "Unknown run #{run_id}"},
            {:ok, number} <- integer(args["number"]),
+           :ok <- in_run(run, number),
            status when is_binary(status) <- args["status"] || {:error, "status is required"} do
         set_issue_status(run.project, number, status)
       end
@@ -126,6 +127,15 @@ defmodule ConductorWeb.OpenCodeMCP do
         {:ok, moved}
       end
     end
+  end
+
+  # Only the run's own issue and its sub-issues: the agent has no business with the rest of the project.
+  defp in_run(run, number) do
+    snapshot = run.issue_snapshot || %{}
+
+    if Enum.any?([snapshot | snapshot["subtasks"] || []], &(&1["number"] == number)),
+      do: :ok,
+      else: {:error, "##{number} is not the issue of this run or one of its sub-issues"}
   end
 
   defp integer(n) when is_integer(n), do: {:ok, n}
