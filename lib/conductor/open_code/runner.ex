@@ -225,7 +225,14 @@ defmodule Conductor.OpenCode.Runner do
          {:ok, prompt} <- resume_prompt(run, id, text),
          :ok <- Server.put_run(run_id, run.models),
          {:ok, _} <- Client.prompt(run.head, prompt) do
-      run = %{run | status: :running, settled: nil, aborted: false}
+      run = %{
+        run
+        | status: :running,
+          settled: nil,
+          aborted: false,
+          questions: withdraw_open_questions(run_id, run.questions)
+      }
+
       state = save(state, run_id, run)
       Runs.set_run_state(run_id, :running)
       {{:ok, id}, state}
@@ -301,6 +308,18 @@ defmodule Conductor.OpenCode.Runner do
   end
 
   defp resume_prompt(_run, id, text), do: {:ok, %{id: id, text: text}}
+
+  # Questions left open when the run ended (it was aborted while it waited) are not asked any more: the message that
+  # goes on is the answer now, and an open one would keep the run from settling.
+  defp withdraw_open_questions(run_id, questions) do
+    {open, answered} = Map.split_with(questions, fn {_, q} -> !q["answered"] end)
+
+    for %{answered_at: nil, qid: qid} = question <- Runs.list_questions(run_id),
+        Map.has_key?(open, qid),
+        do: Runs.withdraw_question(question)
+
+    answered
+  end
 
   # A form is answered where it waits. One that went away meanwhile reaches the agent as a message instead; when
   # the server cannot say, the answer fails and can be sent again.

@@ -183,6 +183,21 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
   end
 
+  test "going on with a run aborted while it waited withdraws the open question", %{run: run} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:ask]", @models)
+    sync()
+    assert [%{answered_at: nil}] = Runs.list_questions(run_id)
+
+    assert :ok = Runner.abort(run_id)
+    assert_receive {:run_settled, ^run_id, %{outcome: "failed", error: "aborted"}}
+
+    assert {:ok, _} = Runner.resume(run_id, "Use Postgres and finish")
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
+    assert Runs.list_questions(run_id) == []
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id
