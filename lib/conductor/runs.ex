@@ -103,7 +103,7 @@ defmodule Conductor.Runs do
   def list_by_status(statuses) do
     Run
     |> Ash.Query.filter(status in ^statuses)
-    |> Ash.Query.sort(:inserted_at)
+    |> Ash.Query.sort([:inserted_at, :id])
     |> Ash.Query.load(project: :repo)
     |> Ash.read!()
   end
@@ -427,7 +427,8 @@ defmodule Conductor.Runs do
   def list_questions(run_id) do
     Question
     |> Ash.Query.filter(run_id == ^run_id)
-    |> Ash.Query.sort(:inserted_at)
+    # Times are kept to the second: the id keeps questions asked in the same second in the order they came.
+    |> Ash.Query.sort([:inserted_at, :id])
     |> Ash.read!()
   end
 

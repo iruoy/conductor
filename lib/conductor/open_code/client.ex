@@ -74,17 +74,21 @@ defmodule Conductor.OpenCode.Client do
   @page 200
 
   @doc "Every session on the server, oldest first, read a page at a time."
-  def sessions, do: sessions(nil, [])
+  def sessions, do: sessions([], nil, [])
 
-  defp sessions(cursor, acc) do
-    params = if cursor, do: [cursor: cursor, limit: @page], else: [order: "asc", limit: @page]
+  @doc "The sessions started from `parent` (its subagents), oldest first."
+  def child_sessions(parent), do: sessions([parentID: parent], nil, [])
+
+  defp sessions(filter, cursor, acc) do
+    params =
+      if cursor, do: [cursor: cursor, limit: @page], else: filter ++ [order: "asc", limit: @page]
 
     case request(:get, "/api/session", params: params) do
       {:ok, %{"data" => page} = body} ->
         next = get_in(body, ["cursor", "next"])
 
         if length(page) == @page and next not in [nil, cursor],
-          do: sessions(next, acc ++ page),
+          do: sessions(filter, next, acc ++ page),
           else: {:ok, acc ++ page}
 
       {:error, _} = error ->

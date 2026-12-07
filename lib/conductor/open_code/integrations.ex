@@ -58,15 +58,26 @@ defmodule Conductor.OpenCode.Integrations do
   def connect(_integration, method, _fields, _key),
     do: {:error, "this method cannot be used here: #{inspect(method["type"])}"}
 
-  @doc "Where an OAuth sign-in stands: `:pending`, `:complete` or `{:failed, message}`."
+  @doc """
+  Where an OAuth sign-in stands: `:pending`, `:complete`, `{:failed, message}`, or `{:unknown, reason}` when
+  opencode could not be asked (it may be restarting): ask again, until the sign-in expires.
+  """
   def oauth_status(integration, attempt) do
     case Client.oauth_status(integration, attempt, Server.data_dir()) do
       {:ok, %{"status" => "complete"}} -> :complete
       {:ok, %{"status" => "failed"} = status} -> {:failed, status["message"] || "sign-in failed"}
       {:ok, %{"status" => _}} -> :pending
-      {:error, reason} -> {:failed, reason}
+      # opencode no longer has the sign-in: it was cancelled, expired, or went with a restart.
+      {:error, "opencode HTTP 404" <> _} -> {:failed, "opencode no longer has this sign-in"}
+      {:error, reason} -> {:unknown, reason}
     end
   end
+
+  @doc "Whether a sign-in opencode started (`attemptID`, `time.expires` in milliseconds) has expired by now."
+  def expired?(%{"time" => %{"expires" => expires}}) when is_number(expires),
+    do: System.system_time(:millisecond) > expires
+
+  def expired?(_attempt), do: false
 
   @doc "Finishes an OAuth sign-in with the code the provider showed, or the address the browser ended on."
   def complete_oauth(integration, attempt, code),

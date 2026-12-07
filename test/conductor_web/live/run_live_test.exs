@@ -684,6 +684,26 @@ defmodule ConductorWeb.RunLiveTest do
       assert has_element?(view, "#run-status[data-status=failed]")
     end
 
+    test "an aborted run withdraws the question it waited on and offers Continue", %{
+      conn: conn,
+      project: project
+    } do
+      models = %{"head" => %{"providerID" => "faux", "id" => "faux-1"}}
+      run = run_fixture(project, "shop-32", %{status: :waiting_for_input, models: models})
+      {:ok, _} = Runs.upsert_question(run.id, "q1", "Which way?")
+      {:ok, answered} = Runs.upsert_question(run.id, "q0", "Before?")
+      {:ok, _} = Runs.answer_question(answered, "this way")
+
+      {:ok, view, _html} = live(conn, ~p"/runs/#{run.id}")
+      assert has_element?(view, "#question-q1")
+
+      {:ok, _} = Runs.abort(run)
+
+      refute has_element?(view, "#question-q1")
+      assert has_element?(view, "#continue-submit")
+      assert [%{qid: "q0"}] = Runs.list_questions(run.id)
+    end
+
     test "a failed run: the error banner, Retry, and the other attempts", %{
       conn: conn,
       project: project

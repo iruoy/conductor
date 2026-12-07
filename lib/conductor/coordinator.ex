@@ -17,7 +17,7 @@ defmodule Conductor.Coordinator do
 
   @doc "Queues a new run for an issue, unless one is already open."
   def enqueue(project, issue_key, snapshot),
-    do: GenServer.call(__MODULE__, {:enqueue, project, issue_key, snapshot})
+    do: call({:enqueue, project, issue_key, snapshot})
 
   @doc "Queues the next attempt of a failed run's issue, with a fresh issue snapshot when GitHub answers."
   def retry(run_id) do
@@ -30,13 +30,13 @@ defmodule Conductor.Coordinator do
           {:error, _} -> run.issue_snapshot
         end
 
-      GenServer.call(__MODULE__, {:retry, run_id, snapshot})
+      call({:retry, run_id, snapshot})
     else
       {:error, if(Run.terminal?(run), do: :not_retryable, else: :still_open)}
     end
   end
 
-  def abort(run_id), do: GenServer.call(__MODULE__, {:abort, run_id}, 30_000)
+  def abort(run_id), do: call({:abort, run_id}, 30_000)
 
   @doc """
   Answers a question: for an opencode form, a reply with a value per field key (`%{"q0" => "Grace"}`); for
@@ -63,10 +63,17 @@ defmodule Conductor.Coordinator do
   Running agents read messages after their tools. Returns the id of the opencode message.
   """
   def message(run_id, text),
-    do: GenServer.call(__MODULE__, {:message, run_id, text}, 60_000)
+    do: call({:message, run_id, text}, 60_000)
 
   @doc "Checks a review PR and marks its run done only when GitHub confirms a merge."
-  def sync_review(run_id), do: GenServer.call(__MODULE__, {:sync_review, run_id}, 60_000)
+  def sync_review(run_id), do: call({:sync_review, run_id}, 60_000)
+
+  # The pages are served while the Coordinator starts (after opencode) or restarts with it.
+  defp call(message, timeout \\ 5_000) do
+    GenServer.call(__MODULE__, message, timeout)
+  catch
+    :exit, {:noproc, _} -> {:error, "Conductor is still starting; try again in a moment."}
+  end
 
   def pump, do: GenServer.cast(__MODULE__, :pump)
 

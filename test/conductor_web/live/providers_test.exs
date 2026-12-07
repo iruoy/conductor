@@ -158,4 +158,38 @@ defmodule ConductorWeb.ProvidersTest do
     refute has_element?(view, "#oauth-attempt")
     assert [_] = Fake.requests("DELETE", "/api/integration/openai/connect/oauth/#{attempt}")
   end
+
+  test "keeps waiting while opencode cannot be asked, until the sign-in expires", %{conn: conn} do
+    {:ok, view, _} = live(conn, ~p"/config")
+    connect_form(view, %{"integration" => "openai"})
+    view |> form("#connect-form", connect: %{method: "1"}) |> render_submit()
+    [attempt] = Map.keys(Fake.get(& &1.attempts))
+
+    Fake.finish_sign_in(attempt, :unavailable)
+    send(view.pid, :poll_sign_in)
+    assert has_element?(view, "#oauth-waiting")
+    refute has_element?(view, "#flash-error")
+
+    # A sign-in whose own time is up is given up.
+    view |> element("#cancel-sign-in") |> render_click()
+    Fake.update(&%{&1 | sign_in_ttl: -1})
+    view |> form("#connect-form", connect: %{method: "1"}) |> render_submit()
+    [attempt] = for {id, %{status: "pending"}} <- Fake.get(& &1.attempts), do: id
+    Fake.finish_sign_in(attempt, :unavailable)
+
+    send(view.pid, :poll_sign_in)
+    refute has_element?(view, "#oauth-attempt")
+    assert has_element?(view, "#flash-error", "expired")
+  end
+
+  test "a sign-in opencode no longer has has failed", %{conn: conn} do
+    {:ok, view, _} = live(conn, ~p"/config")
+    connect_form(view, %{"integration" => "openai"})
+    view |> form("#connect-form", connect: %{method: "1"}) |> render_submit()
+
+    Fake.update(&%{&1 | attempts: %{}})
+    send(view.pid, :poll_sign_in)
+    refute has_element?(view, "#oauth-attempt")
+    assert has_element?(view, "#flash-error", "no longer has this sign-in")
+  end
 end

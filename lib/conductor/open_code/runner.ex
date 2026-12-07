@@ -164,7 +164,7 @@ defmodule Conductor.OpenCode.Runner do
   #
   # runs:     run_id => %{head, cwd, models, status, settled, aborted, questions: %{qid => question}, sessions,
   #           stopped: the sessions an abort interrupted, which stay so until told to go on}
-  # sessions: session id => %{run_id, role, sent: %{message id => hash}, cursor, open, attached, live, shells}
+  # sessions: session id => %{run_id, role, sent: %{open message id => hash}, cursor, open, attached, live, shells}
   #           (`cursor`: opencode's cursor after the last message read; `open`: ids of messages that may still change)
   # stream:   pid of the event stream, every session's events
 
@@ -933,27 +933,43 @@ defmodule Conductor.OpenCode.Runner do
     end)
   end
 
-  # Tracks the subagent sessions of open runs that the runner missed the `session.created` event of.
+  # Tracks the subagent sessions of open runs that the runner missed the `session.created` event of: the children
+  # of each of their sessions, and theirs in turn. Settled runs are not asked about.
   defp adopt_children(state) do
-    case Client.sessions() do
-      {:ok, sessions} ->
-        for %{"id" => sid, "parentID" => parent} = s <- sessions,
-            is_binary(parent),
-            not Map.has_key?(state.sessions, sid),
-            %{run_id: run_id} <- [state.sessions[parent]],
-            state.runs[run_id].status != :settled,
-            reduce: state do
-          state ->
+    parents =
+      for {_run_id, %{status: status} = run} <- state.runs,
+          status != :settled,
+          sid <- run.sessions,
+          do: sid
+
+    adopt_children(state, parents)
+  end
+
+  defp adopt_children(state, []), do: state
+
+  defp adopt_children(state, [parent | rest]) do
+    case Client.child_sessions(parent) do
+      {:ok, children} ->
+        %{run_id: run_id} = state.sessions[parent]
+        new = Enum.reject(children, &Map.has_key?(state.sessions, &1["id"]))
+
+        state =
+          Enum.reduce(new, state, fn %{"id" => sid} = s, state ->
             run = state.runs[run_id]
 
             state
             |> put_run(run_id, %{run | sessions: run.sessions ++ [sid]})
             |> track_session(sid, run_id, "sub:" <> (s["title"] || s["agent"] || sid))
-        end
+          end)
+
+        adopt_children(state, rest ++ Enum.map(new, & &1["id"]))
 
       {:error, reason} ->
-        Logger.warning("opencode runner could not list sessions: #{inspect(reason)}")
-        state
+        Logger.warning(
+          "opencode runner could not list the subagents of #{parent}: #{inspect(reason)}"
+        )
+
+        adopt_children(state, rest)
     end
   end
 
@@ -1112,12 +1128,15 @@ defmodule Conductor.OpenCode.Runner do
           :ok
       end
 
+      open = Enum.uniq(retry ++ open_ids(session.open -- gone, messages))
+
+      # Only an open message is read again: what was sent of the others is not needed any more.
       state =
         put_in(state.sessions[sid], %{
           session
-          | sent: Map.merge(session.sent, hashes),
+          | sent: session.sent |> Map.merge(hashes) |> Map.take(open),
             cursor: cursor,
-            open: Enum.uniq(retry ++ open_ids(session.open -- gone, messages)),
+            open: open,
             attached: true
         })
 

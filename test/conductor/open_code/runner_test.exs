@@ -104,15 +104,37 @@ defmodule Conductor.OpenCode.RunnerTest do
     {:ok, _} = Runner.start_run(run.id, @cwd, "Implement #1 [fake:hang]", @models)
 
     # Created while the event stream was down: no session.created reaches the runner.
+    # So is the subagent's own subagent, and an unrelated session of the server.
     child = %{"id" => "ses_missed", "parentID" => head, "title" => "Subtask #2"}
-    Fake.update(&put_in(&1.sessions["ses_missed"], child))
+    grandchild = %{"id" => "ses_missed_2", "parentID" => "ses_missed", "title" => "Subtask #3"}
+    other = %{"id" => "ses_other", "parentID" => "ses_elsewhere", "title" => "Not ours"}
+
+    Fake.update(fn state ->
+      sessions =
+        Map.merge(state.sessions, %{
+          "ses_missed" => child,
+          "ses_missed_2" => grandchild,
+          "ses_other" => other
+        })
+
+      %{state | sessions: sessions}
+    end)
+
     Fake.put_messages("ses_missed", [Fake.user("msg_sub", "Implement #2")])
     sync()
     assert Runner.run_of_session("ses_missed") == nil
+    listed = length(Fake.requests("GET", "/api/session"))
 
     send(runner, :reconnect)
     assert Runner.run_of_session("ses_missed") == run.id
+    assert Runner.run_of_session("ses_missed_2") == run.id
+    assert Runner.run_of_session("ses_other") == nil
     assert ["sub:Subtask #2"] = for({"ses_missed", role} <- Runs.conversations(run.id), do: role)
+
+    # Only the run's own sessions were asked for their children; the server's list was not read whole.
+    assert Fake.requests("GET", "/api/session")
+           |> Enum.drop(listed)
+           |> Enum.all?(&is_map_key(&1, "parentID"))
   end
 
   test "waits when the server cannot say whether subagents still work", %{run: run, head: head} do

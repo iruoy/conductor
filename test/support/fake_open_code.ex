@@ -40,7 +40,9 @@ defmodule Conductor.FakeOpenCode do
           models: Keyword.get(opts, :models, default_models()),
           integrations: Keyword.get(opts, :integrations, default_integrations()),
           # OAuth sign-ins under way: attempt id => %{integration, status}.
-          attempts: %{}
+          attempts: %{},
+          # How long a sign-in lasts, in milliseconds (opencode gives ten minutes).
+          sign_in_ttl: Keyword.get(opts, :sign_in_ttl, 600_000)
         }
       end,
       name: __MODULE__
@@ -116,6 +118,9 @@ defmodule Conductor.FakeOpenCode do
       |> add_connection(integration, "Signed in", "oauth")
     end)
   end
+
+  def finish_sign_in(attempt, :unavailable),
+    do: update(&put_in(&1, [:attempts, attempt, :status], "unavailable"))
 
   def finish_sign_in(attempt, {:failed, message}),
     do: update(&put_in(&1, [:attempts, attempt, :status], {"failed", message}))
@@ -379,7 +384,7 @@ defmodule Conductor.FakeOpenCode do
   defp respond(conn, "GET", ["api", "session"], params) do
     if get(&Map.get(&1, :list_fails, false)),
       do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
-      else: page(conn, get(&Enum.sort_by(Map.values(&1.sessions), fn s -> s["id"] end)), params)
+      else: page(conn, sessions(params["parentID"]), params)
   end
 
   defp respond(conn, "GET", ["api", "agent"], _),
@@ -510,6 +515,7 @@ defmodule Conductor.FakeOpenCode do
 
   defp respond(conn, "POST", ["api", "integration", id, "connect", "oauth"], _) do
     attempt = "att_#{tick()}"
+    now = System.system_time(:millisecond)
     update(&put_in(&1, [:attempts, attempt], %{integration: id, status: "pending"}))
 
     data(conn, %{
@@ -518,13 +524,15 @@ defmodule Conductor.FakeOpenCode do
       "instructions" => "Enter code WXYZ-1234",
       "mode" => "auto",
       "paste" => true,
-      "time" => %{"created" => 0, "expires" => 0}
+      "time" => %{"created" => now, "expires" => now + get(& &1.sign_in_ttl)}
     })
   end
 
   defp respond(conn, "GET", ["api", "integration", _id, "connect", "oauth", attempt], _) do
     case get(& &1.attempts[attempt]) do
       %{status: {"failed", message}} -> data(conn, %{"status" => "failed", "message" => message})
+      # opencode could not be asked (restarting, overloaded).
+      %{status: "unavailable"} -> Plug.Conn.send_resp(conn, 503, "unavailable")
       %{status: status} -> data(conn, %{"status" => status})
       nil -> not_found(conn)
     end
@@ -616,6 +624,16 @@ defmodule Conductor.FakeOpenCode do
       do: script(sid, body)
 
     conn
+  end
+
+  # Every session, or a parent's children.
+  defp sessions(parent) do
+    get(fn state ->
+      state.sessions
+      |> Map.values()
+      |> Enum.filter(&(is_nil(parent) or &1["parentID"] == parent))
+      |> Enum.sort_by(& &1["id"])
+    end)
   end
 
   defp not_found(conn),

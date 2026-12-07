@@ -684,8 +684,17 @@ defmodule ConductorWeb.ConfigLive do
 
     case Integrations.oauth_status(attempt.integration, attempt.data["attemptID"]) do
       :pending ->
-        {:noreply,
-         assign(socket, sign_in_timer: Process.send_after(self(), :poll_sign_in, 2_000))}
+        {:noreply, poll_again(socket)}
+
+      {:unknown, reason} ->
+        if Integrations.expired?(attempt.data) do
+          {:noreply,
+           socket
+           |> assign(attempt: nil)
+           |> put_flash(:error, "Signing in to #{attempt.name} expired: #{reason}")}
+        else
+          {:noreply, poll_again(socket)}
+        end
 
       :complete ->
         {:noreply, connected(socket, attempt.name)}
@@ -699,6 +708,9 @@ defmodule ConductorWeb.ConfigLive do
   end
 
   ## Helpers
+
+  defp poll_again(socket),
+    do: assign(socket, sign_in_timer: Process.send_after(self(), :poll_sign_in, 2_000))
 
   defp stop_polling(%{assigns: %{sign_in_timer: nil}} = socket), do: socket
 

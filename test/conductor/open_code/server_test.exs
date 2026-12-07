@@ -30,6 +30,26 @@ defmodule Conductor.OpenCode.ServerTest do
     assert %{action: "tool.use", resource: "generate_*", effect: "deny"} in document["policies"]
   end
 
+  test "points opencode at Conductor's MCP server on this machine, not at its public URL" do
+    endpoint = Application.get_env(:conductor, ConductorWeb.Endpoint)
+    on_exit(fn -> Application.put_env(:conductor, ConductorWeb.Endpoint, endpoint) end)
+
+    assert Server.config_document(%{})["mcp"]["servers"]["conductor"].url ==
+             "http://127.0.0.1:#{endpoint[:http][:port]}/mcp/opencode"
+
+    # A release listens everywhere behind its public host; opencode still goes through the loopback.
+    Application.put_env(
+      :conductor,
+      ConductorWeb.Endpoint,
+      Keyword.merge(endpoint,
+        url: [host: "conductor.example.com", port: 443, scheme: "https"],
+        http: [ip: {0, 0, 0, 0, 0, 0, 0, 0}, port: 4100]
+      )
+    )
+
+    assert Server.mcp_url() == "http://[::1]:4100/mcp/opencode"
+  end
+
   describe "waiting for a run's subagents" do
     setup do
       Conductor.FakeOpenCode.start()

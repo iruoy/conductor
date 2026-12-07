@@ -151,6 +151,7 @@ defmodule Conductor.Runs.Run do
     update :settle do
       accept [:outcome, :summary, :error]
       change transition_state(:handing_off)
+      change Conductor.Runs.Changes.WithdrawOpenQuestions
     end
 
     update :complete do
@@ -190,11 +191,13 @@ defmodule Conductor.Runs.Run do
       accept []
       change set_attribute(:error, "aborted")
       change transition_state(:failed)
+      change Conductor.Runs.Changes.WithdrawOpenQuestions
     end
 
     update :fail do
       accept [:error]
       change transition_state(:failed)
+      change Conductor.Runs.Changes.WithdrawOpenQuestions
     end
   end
 

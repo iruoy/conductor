@@ -11,7 +11,8 @@ defmodule Conductor.Application do
         {Ecto.Migrator,
          repos: Application.fetch_env!(:conductor, :ecto_repos), skip: skip_migrations?()},
         {Phoenix.PubSub, name: Conductor.PubSub},
-        # Before the workers: opencode's config names the endpoint's URL for Conductor's MCP server.
+        # Before the workers, so Conductor's MCP server answers once opencode connects to it. Pages served while
+        # the workers start get an error from the Coordinator until it runs.
         ConductorWeb.Endpoint
       ] ++ workers()
 

@@ -2,10 +2,11 @@ defmodule Conductor.OpenCode.Server do
   @moduledoc """
   Runs Conductor's own `opencode serve` as an Erlang Port, with configuration Conductor writes.
 
-  The server gets its own config home (`<data>/xdg/opencode/opencode.jsonc`) and database (`<data>/opencode.db`)
-  and ignores project config, so neither the user's global opencode setup (MCP servers, skills) nor a client
-  repository's `.opencode/` changes what the agent can do. Credentials are opencode's own store: log in with
-  `opencode auth login <provider>`.
+  The server gets its own config home (`<data>/xdg/opencode/opencode.jsonc`), database (`<data>/opencode.db`) and
+  data, state and cache folders (`<data>/xdg-data`, `xdg-state`, `xdg-cache`: logs, snapshots, shell output,
+  locks, plugin packages), and ignores project config, so neither the user's global opencode setup (MCP servers,
+  skills) nor a client repository's `.opencode/` changes what the agent can do, and none of it mixes with the
+  user's own opencode. Credentials are in the database: connect providers on `/config`.
 
   The config declares:
 
@@ -180,7 +181,7 @@ defmodule Conductor.OpenCode.Server do
         "servers" => %{
           "conductor" => %{
             type: "remote",
-            url: ConductorWeb.Endpoint.url() <> "/mcp/opencode",
+            url: mcp_url(),
             headers: %{"authorization" => "Bearer " <> mcp_token()},
             codemode: false
           }
@@ -203,6 +204,31 @@ defmodule Conductor.OpenCode.Server do
 
   @doc "The bearer token opencode presents to Conductor's MCP endpoint."
   def mcp_token, do: Keyword.fetch!(config(), :mcp_token)
+
+  @doc """
+  Where opencode reaches Conductor's MCP server: the endpoint's own listener on this machine, not its public URL,
+  which may go through DNS, TLS and a proxy that asks for a login. `config :conductor, Conductor.OpenCode,
+  mcp_url: _` sets another.
+  """
+  def mcp_url do
+    Keyword.get(config(), :mcp_url) || listener_url() <> "/mcp/opencode"
+  end
+
+  defp listener_url do
+    http = Application.get_env(:conductor, ConductorWeb.Endpoint, [])[:http] || []
+
+    host =
+      case http[:ip] do
+        nil -> "127.0.0.1"
+        # Listening everywhere: this machine's loopback reaches it.
+        {0, 0, 0, 0} -> "127.0.0.1"
+        {0, 0, 0, 0, 0, 0, 0, 0} -> "[::1]"
+        {_, _, _, _} = ip -> to_string(:inet.ntoa(ip))
+        ip -> "[#{:inet.ntoa(ip)}]"
+      end
+
+    "http://#{host}:#{http[:port] || 4000}"
+  end
 
   def data_dir, do: Path.expand(Keyword.get(config(), :data_dir, "data/opencode"))
   defp config_path, do: Path.join([data_dir(), "xdg", "opencode", "opencode.jsonc"])
@@ -247,6 +273,9 @@ defmodule Conductor.OpenCode.Server do
 
     env = [
       {"XDG_CONFIG_HOME", Path.join(data_dir(), "xdg")},
+      {"XDG_DATA_HOME", Path.join(data_dir(), "xdg-data")},
+      {"XDG_STATE_HOME", Path.join(data_dir(), "xdg-state")},
+      {"XDG_CACHE_HOME", Path.join(data_dir(), "xdg-cache")},
       {"OPENCODE_DB", Path.join(data_dir(), "opencode.db")},
       {"OPENCODE_PASSWORD", Client.password()},
       {"OPENCODE_DISABLE_PROJECT_CONFIG", "1"},

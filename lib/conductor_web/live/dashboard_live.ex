@@ -470,7 +470,7 @@ defmodule ConductorWeb.DashboardLive do
         {:noreply, put_flash(socket, :info, "Queued #{run.id}")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Cannot retry: #{inspect(reason)}")}
+        {:noreply, put_flash(socket, :error, "Cannot retry: #{reason_text(reason)}")}
     end
   end
 
@@ -480,7 +480,7 @@ defmodule ConductorWeb.DashboardLive do
         {:noreply, put_flash(socket, :info, "Aborting #{id}")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Cannot abort: #{inspect(reason)}")}
+        {:noreply, put_flash(socket, :error, "Cannot abort: #{reason_text(reason)}")}
     end
   end
 
@@ -730,4 +730,8 @@ defmodule ConductorWeb.DashboardLive do
 
   defp unit(1, name), do: name
   defp unit(n, name), do: "#{n} #{name}s"
+
+  # A reason worded for people as it is, any other as Elixir shows it.
+  defp reason_text(reason) when is_binary(reason), do: reason
+  defp reason_text(reason), do: inspect(reason)
 end

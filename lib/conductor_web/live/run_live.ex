@@ -730,7 +730,8 @@ defmodule ConductorWeb.RunLive do
             {:noreply, socket |> assign_questions() |> put_flash(:info, "Answer sent")}
 
           {:error, reason} ->
-            {:noreply, put_flash(socket, :error, "Could not send the answer: #{inspect(reason)}")}
+            {:noreply,
+             put_flash(socket, :error, "Could not send the answer: #{reason_text(reason)}")}
         end
     end
   end
@@ -753,7 +754,7 @@ defmodule ConductorWeb.RunLive do
         {:noreply, put_flash(socket, :info, "Aborting…")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Cannot abort: #{inspect(reason)}")}
+        {:noreply, put_flash(socket, :error, "Cannot abort: #{reason_text(reason)}")}
     end
   end
 
@@ -763,7 +764,7 @@ defmodule ConductorWeb.RunLive do
         {:noreply, push_navigate(socket, to: ~p"/runs/#{run.id}")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Cannot retry: #{inspect(reason)}")}
+        {:noreply, put_flash(socket, :error, "Cannot retry: #{reason_text(reason)}")}
     end
   end
 
@@ -1242,4 +1243,8 @@ defmodule ConductorWeb.RunLive do
       answer_form: to_form(%{}, as: :answer)
     )
   end
+
+  # A reason worded for people as it is, any other as Elixir shows it.
+  defp reason_text(reason) when is_binary(reason), do: reason
+  defp reason_text(reason), do: inspect(reason)
 end
