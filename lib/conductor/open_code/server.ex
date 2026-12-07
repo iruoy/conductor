@@ -163,7 +163,8 @@ defmodule Conductor.OpenCode.Server do
           system: @head_system
         }),
       # Unattended: nothing may wait for an approval nobody gives.
-      # Codemode's `execute` tool offers opencode's own tools on top of the coding ones. Without `execute` they
+      # Codemode's `execute` tool offers opencode's own tools on top of the coding ones; only a permission denies it, a
+      # `tool.use` policy cannot (anomalyco/opencode#56349). Without `execute` they
       # become plain `opencode_*` tools (worktrees, moving a session), which only a permission turns off; except
       # `opencode_worktree_remove`, which asks for `edit` and so stays (anomalyco/opencode#61121).
       "permissions" => [
