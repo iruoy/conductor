@@ -87,8 +87,12 @@ defmodule Conductor.OpenCode.Client do
   def shell_output(shell, directory, cursor),
     do: get("/api/shell/#{shell}/output", location: directory, cursor: cursor)
 
-  @doc "Asks a decision model typed questions about some input; stateless."
-  def decisions(attrs), do: post("/api/experimental/generate/decisions", attrs)
+  @doc """
+  Asks a decision model typed questions about some input; stateless. opencode finds models per directory: without
+  one it knows none.
+  """
+  def decisions(attrs, directory),
+    do: post("/api/experimental/generate/decisions", attrs, location: directory)
 
   @doc "The agents opencode has for a directory: the config's, once it has read it."
   def agents(directory), do: get("/api/agent", location: directory)
@@ -117,8 +121,8 @@ defmodule Conductor.OpenCode.Client do
     end
   end
 
-  defp post(path, body) do
-    case request(:post, path, json: body) do
+  defp post(path, body, params \\ []) do
+    case request(:post, path, json: body, params: params) do
       {:ok, %{"data" => data}} -> {:ok, data}
       other -> other
     end

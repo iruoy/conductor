@@ -349,8 +349,12 @@ defmodule Conductor.FakeOpenCode do
       else: interrupt(conn, sid)
   end
 
+  # Like opencode, which finds models per directory, the fake knows none without one.
   defp respond(conn, "POST", ["api", "experimental", "generate", "decisions"], _) do
-    case get(& &1.decisions) do
+    case if(conn.query_params["location"]["directory"],
+           do: get(& &1.decisions),
+           else: {:error, 404}
+         ) do
       {:ok, reply} ->
         data(conn, reply)
 

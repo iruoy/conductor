@@ -8,7 +8,7 @@ defmodule Conductor.Classification do
   (`CONDUCTOR_CLASSIFIER_MODEL=provider/model`). See `docs/complexity-classifier.md`.
   """
   alias Conductor.{Prompt, Runs}
-  alias Conductor.OpenCode.Client
+  alias Conductor.OpenCode.{Client, Server}
 
   @timeout 7_000
 
@@ -18,7 +18,7 @@ defmodule Conductor.Classification do
     %{value: "high", description: "A large, risky or unclear change (Size L, XL)"}
   ]
 
-  def persist(run, decide \\ &Client.decisions/1)
+  def persist(run, decide \\ &decide/1)
   def persist(%{classifications: classifications}, _decide) when is_map(classifications), do: :ok
 
   def persist(run, decide) do
@@ -72,6 +72,9 @@ defmodule Conductor.Classification do
 
     Runs.set_classifications(run, %{classifications: classifications})
   end
+
+  @doc false
+  def decide(request), do: Client.decisions(request, Server.data_dir())
 
   defp sized?(issue), do: is_binary(issue["size"]) and String.trim(issue["size"]) != ""
 

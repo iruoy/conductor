@@ -8,12 +8,15 @@ Suggestions come from opencode's decision models (`POST /api/experimental/genera
 opencode 2.4). To opt in, name one, then restart the application:
 
 ```
-CONDUCTOR_CLASSIFIER_MODEL=openai/gpt-6-luna   # provider/model as opencode lists it
+CONDUCTOR_CLASSIFIER_MODEL=<provider>/<model>   # a decision model, as opencode names it
 ```
 
 The provider needs credentials in Conductor's opencode database (see the README's `opencode auth login` line, or its
-API key in the environment), and the model
-must support decisions. Whether it does shows only when it is asked.
+API key in the environment), and the model must be a decision model: one whose catalog `type` is `decision`. opencode
+refuses a chat model ("is a chat model, not a decision model"), and none of the chat models of OpenAI, OpenRouter,
+OpenCode or Claude Agent qualifies. In opencode 2.4.5 no connected provider offered a decision model, and marking a
+chat model `type: "decision"` in opencode's config makes opencode lose the model, so for now every suggestion falls
+back. Whether a model works shows only when it is asked.
 
 Only issues without a Size are asked about: one `choice` question (low, medium, high) per issue, in a single request
 that holds the issue tree as JSON, with every Size removed. The titles and descriptions may contain private project

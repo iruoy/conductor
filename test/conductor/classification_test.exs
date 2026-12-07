@@ -53,6 +53,24 @@ defmodule Conductor.ClassificationTest do
     assert :ok = Classification.persist(saved, fn _ -> flunk("must not reclassify") end)
   end
 
+  test "asks opencode in Conductor's own directory, where it knows the providers' models" do
+    Conductor.FakeOpenCode.start(
+      decisions:
+        {:ok,
+         %{
+           "answers" => [
+             %{"type" => "choice", "name" => "#1", "choice" => "medium", "confidence" => 0.6}
+           ]
+         }}
+    )
+
+    {:ok, run} = Runs.create_run(project_fixture(), "shop-1", snapshot("shop-1", "Root"))
+    assert {:ok, _} = Classification.persist(run)
+
+    assert %{"status" => "suggested", "complexity" => "medium"} =
+             Runs.get_run!(run.id).classifications["#1"]
+  end
+
   test "hides the parent's Size too when it asks about a subtask" do
     issue =
       snapshot("shop-1", "Root", %{
