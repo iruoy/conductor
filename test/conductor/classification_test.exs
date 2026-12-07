@@ -6,9 +6,8 @@ defmodule Conductor.ClassificationTest do
   @model %{"providerID" => "test", "id" => "decider"}
 
   setup do
-    previous = Application.get_env(:conductor, Classification)
-    Application.put_env(:conductor, Classification, model: @model)
-    on_exit(fn -> Application.put_env(:conductor, Classification, previous || []) end)
+    settings_fixture(%{classifier_model: @model})
+    :ok
   end
 
   test "asks a decision model about unsized issues, once, without changing Size routing or models" do
@@ -55,6 +54,7 @@ defmodule Conductor.ClassificationTest do
 
   test "asks opencode in Conductor's own directory, where it knows the providers' models" do
     Conductor.FakeOpenCode.start(
+      decision_misses: 1,
       decisions:
         {:ok,
          %{
@@ -117,7 +117,7 @@ defmodule Conductor.ClassificationTest do
       assert saved.classifications["#1"]["complexity"] == "high"
     end
 
-    Application.put_env(:conductor, Classification, [])
+    settings_fixture(%{classifier_model: nil})
     {:ok, run} = Runs.create_run(project, "shop-9", snapshot("shop-9"))
     assert {:ok, _} = Classification.persist(run, fn _ -> flunk("disabled") end)
     assert Runs.get_run!(run.id).classifications["#9"]["reason"] =~ "disabled"

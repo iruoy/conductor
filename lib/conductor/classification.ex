@@ -3,11 +3,10 @@ defmodule Conductor.Classification do
   Shadow-only size audit: suggests a complexity for issues without a Size. Never changes the prompt or routing.
 
   Suggestions come from opencode's decision models (`POST /api/experimental/generate/decisions`): one `choice`
-  question per issue without a Size, about the issue tree, answered with probabilities. It is off unless
-  `config :conductor, Conductor.Classification, model: %{"providerID" => _, "id" => _}` names a decision model
-  (`CONDUCTOR_CLASSIFIER_MODEL=provider/model`). See `docs/complexity-classifier.md`.
+  question per issue without a Size, about the issue tree, answered with probabilities. It is off unless the settings
+  name a decision model (`classifier_model`, chosen on `/config`). See `docs/complexity-classifier.md`.
   """
-  alias Conductor.{Prompt, Runs}
+  alias Conductor.{Config, Prompt, Runs}
   alias Conductor.OpenCode.{Client, Server}
 
   @timeout 7_000
@@ -74,12 +73,25 @@ defmodule Conductor.Classification do
   end
 
   @doc false
-  def decide(request), do: Client.decisions(request, Server.data_dir())
+  def decide(request), do: decide(request, 3)
+
+  # opencode loads a directory on its first request there: until then it finds no model, so a decision request
+  # right after opencode (re)started answers "not found". The next one, moments later, is answered.
+  defp decide(request, tries) do
+    case Client.decisions(request, Server.data_dir()) do
+      {:error, "opencode HTTP 404" <> _} when tries > 1 ->
+        Process.sleep(500)
+        decide(request, tries - 1)
+
+      result ->
+        result
+    end
+  end
 
   defp sized?(issue), do: is_binary(issue["size"]) and String.trim(issue["size"]) != ""
 
   defp model do
-    case Application.get_env(:conductor, __MODULE__, [])[:model] do
+    case Config.get_settings().classifier_model do
       %{"providerID" => _, "id" => _} = model -> model
       _ -> nil
     end

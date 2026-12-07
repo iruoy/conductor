@@ -5,18 +5,16 @@ Heads keep the head model; missing-Size subagents keep the existing high tier. T
 routing and, when present, the suggested tier, the model, and its audit reason.
 
 Suggestions come from opencode's decision models (`POST /api/experimental/generate/decisions`, experimental in
-opencode 2.4). To opt in, name one, then restart the application:
+opencode 2.4). To opt in, choose one as **Size suggestions model** in the settings on `/config`; **Off** turns
+suggestions off again. The choice applies to runs provisioned after it is saved.
 
-```
-CONDUCTOR_CLASSIFIER_MODEL=<provider>/<model>   # a decision model, as opencode names it
-```
+The list holds the decision models (catalog `type` `decision`) of the providers connected in Conductor's opencode
+database (see the README's `opencode auth login` line), which opencode only lists when asked for that type. Chat
+models are refused for decisions ("is a chat model, not a decision model"). In opencode 2.4.5 these worked:
 
-The provider needs credentials in Conductor's opencode database (see the README's `opencode auth login` line, or its
-API key in the environment), and the model must be a decision model: one whose catalog `type` is `decision`. opencode
-refuses a chat model ("is a chat model, not a decision model"), and none of the chat models of OpenAI, OpenRouter,
-OpenCode or Claude Agent qualifies. In opencode 2.4.5 no connected provider offered a decision model, and marking a
-chat model `type: "decision"` in opencode's config makes opencode lose the model, so for now every suggestion falls
-back. Whether a model works shows only when it is asked.
+- `openrouter/perplexity/pplx-decider-v1.3:free` and `opencode/jev-1.13-free`, free;
+- `opencode/gpt-6-luna-decision`, OpenAI's decision model, billed from an OpenCode balance. OpenAI's own provider
+  has no route for decisions yet (anomalyco/opencode#65569).
 
 Only issues without a Size are asked about: one `choice` question (low, medium, high) per issue, in a single request
 that holds the issue tree as JSON, with every Size removed. The titles and descriptions may contain private project

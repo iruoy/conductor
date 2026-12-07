@@ -29,16 +29,6 @@ if config_env() != :test do
     mcp_token: secret.(),
     data_dir:
       System.get_env("CONDUCTOR_DATA", Path.dirname(opencode[:data_dir])) |> Path.join("opencode")
-
-  # Shadow size suggestions from an opencode decision model, off unless named (docs/complexity-classifier.md).
-  case String.split(System.get_env("CONDUCTOR_CLASSIFIER_MODEL", ""), "/", parts: 2) do
-    [provider, model] when provider != "" and model != "" ->
-      config :conductor, Conductor.Classification,
-        model: %{"providerID" => provider, "id" => model}
-
-    _ ->
-      :ok
-  end
 end
 
 if config_env() == :prod do

@@ -69,7 +69,6 @@ Environment:
 | `CONDUCTOR_DATA` | Data directory, default `data`; opencode's config, database and sessions go to `<data>/opencode` |
 | `CONDUCTOR_OPENCODE_URL` | Where Conductor's opencode server listens, default `http://127.0.0.1:4096` |
 | `CONDUCTOR_OPENCODE_PASSWORD` | That server's password, generated at every start by default |
-| `CONDUCTOR_CLASSIFIER_MODEL` | `provider/model` of an opencode decision model for [Size suggestions](docs/complexity-classifier.md), off by default |
 
 Git pushes use the machine's own git credentials (SSH agent or credential helper) for the repositories' clone URLs.
 

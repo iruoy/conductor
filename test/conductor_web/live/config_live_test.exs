@@ -202,6 +202,42 @@ defmodule ConductorWeb.ConfigLiveTest do
     refute Map.has_key?(Config.get_settings().models, "low")
   end
 
+  test "the size suggestions model is one of opencode's decision models, or off", %{
+    conn: conn,
+    tmp_dir: dir
+  } do
+    stub_github()
+    start_workers(dir)
+    settings_fixture()
+    {:ok, view, _} = live(conn, ~p"/config")
+
+    # Only decision models are offered for it, and only chat models for the roles.
+    assert has_element?(view, "#classifier-model option[value='']", "Off")
+    refute has_element?(view, "#classifier-model option[selected]")
+    assert has_element?(view, "#classifier-model option[value='faux/decider-1']")
+    refute has_element?(view, "#classifier-model option[value='faux/faux-1']")
+    refute has_element?(view, "#model-head option[value='faux/decider-1']")
+
+    view
+    |> form("#settings-form", settings: %{classifier_model: "faux/decider-1"})
+    |> render_submit()
+
+    assert Config.get_settings().classifier_model == %{
+             "providerID" => "faux",
+             "id" => "decider-1"
+           }
+
+    assert has_element?(view, "#classifier-model option[value='faux/decider-1'][selected]")
+
+    # A saved model opencode no longer lists stays chosen.
+    settings_fixture(%{classifier_model: %{"providerID" => "gone", "id" => "decider"}})
+    {:ok, view, _} = live(conn, ~p"/config")
+    assert has_element?(view, "#classifier-model option[value='gone/decider'][selected]")
+
+    view |> form("#settings-form", settings: %{classifier_model: ""}) |> render_submit()
+    assert Config.get_settings().classifier_model == nil
+  end
+
   test "delete failures remain visible and preserve records", %{conn: conn, tmp_dir: dir} do
     stub_github()
     start_workers(dir)

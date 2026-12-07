@@ -79,19 +79,27 @@ defmodule Conductor.OpenCode.Runner do
   The chat models opencode can use, as `%{"providerID", "id", "name", "variants" => [variant id]}`, by provider
   and name. Variants are a model's reasoning settings (`low`, `high`, ...), chosen per role in the settings.
   """
-  def models, do: models(15)
+  def models, do: models("chat")
+
+  @doc """
+  The decision models opencode can use, for size suggestions, in the same shape (decision models have no variants).
+  opencode lists them only when asked for them by type.
+  """
+  def decision_models, do: models("decision")
 
   # opencode loads its model catalog in the background after it starts: an empty list is retried for a few seconds.
-  defp models(tries) do
-    case Client.models(Server.data_dir()) do
+  # Decision models are asked for together with the chat models: on their own, opencode can answer none right after
+  # it starts.
+  defp models(type, tries \\ 15) do
+    case Client.models(Server.data_dir(), Enum.uniq(["chat", type])) do
       {:ok, []} when tries > 1 ->
         Process.sleep(200)
-        models(tries - 1)
+        models(type, tries - 1)
 
       {:ok, models} ->
         {:ok,
          models
-         |> Enum.filter(&(&1["type"] in [nil, "chat"] and &1["enabled"] != false))
+         |> Enum.filter(&((&1["type"] || "chat") == type and &1["enabled"] != false))
          |> Enum.map(fn model ->
            %{
              # A model reference names the catalog entry (`id`); `modelID` is what the provider's API calls it,

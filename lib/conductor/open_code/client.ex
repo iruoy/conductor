@@ -8,7 +8,8 @@ defmodule Conductor.OpenCode.Client do
 
   def info, do: get("/api/info", [])
 
-  def models(directory), do: get("/api/model", location: directory)
+  def models(directory, types \\ ["chat"]),
+    do: get("/api/model", [location: directory] ++ for(type <- types, do: {:types, type}))
 
   def create_session(attrs), do: post("/api/session", attrs)
 

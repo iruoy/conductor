@@ -11,7 +11,7 @@ defmodule ConductorWeb.ConfigLive do
 
     {:ok,
      socket
-     |> assign(page_title: "Config", models: [], models_error: nil)
+     |> assign(page_title: "Config", models: [], decision_models: [], models_error: nil)
      |> assign_settings(settings)
      |> assign(repo_form: nil, github_repos: nil, github_repos_error: nil)
      |> assign(project_form: nil, github_projects: nil, github_projects_error: nil)
@@ -29,7 +29,7 @@ defmodule ConductorWeb.ConfigLive do
           <header class="flex h-11 items-center gap-3 border-b border-base-300 px-4">
             <h2 class="text-sm font-semibold">Settings</h2>
             <p class="min-w-0 flex-1 truncate text-fg-secondary">
-              Models per task complexity and run limits
+              Models per task complexity, size suggestions and run limits
             </p>
             <button
               type="submit"
@@ -94,6 +94,17 @@ defmodule ConductorWeb.ConfigLive do
                 type="number"
                 label="Prune workspaces after (days)"
               />
+              <div class="sm:col-span-2">
+                <.input
+                  type="select"
+                  id="classifier-model"
+                  field={@settings_form[:classifier_model]}
+                  value={@classifier_choice}
+                  label="Size suggestions model (decision models)"
+                  options={model_options(@decision_models, @classifier_choice)}
+                  prompt="Off"
+                />
+              </div>
             </div>
           </.form>
         </section>
@@ -445,15 +456,14 @@ defmodule ConductorWeb.ConfigLive do
           choices
       end
 
-    models = decode_models(choices)
-    attrs = Map.put(params, "models", models)
+    attrs = settings_attrs(params, choices)
     form = Form.validate(socket.assigns.settings_form, attrs)
 
     {:noreply, assign_settings_form(socket, form, choices)}
   end
 
   def handle_event("save_settings", %{"settings" => params}, socket) do
-    attrs = Map.put(params, "models", decode_models(params["models"] || %{}))
+    attrs = settings_attrs(params, params["models"] || %{})
 
     case Form.submit(socket.assigns.settings_form, params: attrs) do
       {:ok, settings} ->
@@ -599,9 +609,24 @@ defmodule ConductorWeb.ConfigLive do
 
     assign(socket,
       settings_form: form,
+      classifier_choice: model_value(Form.value(form, :classifier_model)),
       model_forms: model_forms,
       model_choices: if(choices, do: decode_models(choices), else: models)
     )
+  end
+
+  # The settings the form's selects stand for: `provider/model` becomes a model reference.
+  defp settings_attrs(params, choices) do
+    params
+    |> Map.put("models", decode_models(choices))
+    |> Map.put("classifier_model", decode_model(params["classifier_model"]))
+  end
+
+  defp decode_model(value) do
+    case String.split(value || "", "/", parts: 2) do
+      [provider, id] when provider != "" and id != "" -> %{"providerID" => provider, "id" => id}
+      _ -> nil
+    end
   end
 
   defp decode_models(choices) do
@@ -709,12 +734,11 @@ defmodule ConductorWeb.ConfigLive do
 
   defp load_models(socket) do
     if connected?(socket) do
-      case Runner.models() do
-        {:ok, models} ->
-          assign(socket, models: models, models_error: nil)
-
-        {:error, reason} ->
-          assign(socket, models_error: inspect(reason))
+      with {:ok, models} <- Runner.models(),
+           {:ok, decision_models} <- Runner.decision_models() do
+        assign(socket, models: models, decision_models: decision_models, models_error: nil)
+      else
+        {:error, reason} -> assign(socket, models_error: inspect(reason))
       end
     else
       socket

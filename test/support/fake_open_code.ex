@@ -32,6 +32,8 @@ defmodule Conductor.FakeOpenCode do
           requests: [],
           clock: 1_000,
           decisions: Keyword.get(opts, :decisions, {:error, 500}),
+          # Decision requests answered "not found" first, as by an opencode that has not loaded the directory yet.
+          decision_misses: Keyword.get(opts, :decision_misses, 0),
           models: Keyword.get(opts, :models, default_models())
         }
       end,
@@ -56,6 +58,13 @@ defmodule Conductor.FakeOpenCode do
         "name" => "Faux 2",
         "type" => "chat",
         "variants" => []
+      },
+      %{
+        "id" => "decider-1",
+        "modelID" => "decider-1",
+        "providerID" => "faux",
+        "name" => "Faux Decider",
+        "type" => "decision"
       }
     ]
   end
@@ -254,7 +263,14 @@ defmodule Conductor.FakeOpenCode do
 
   defp respond(conn, "GET", ["api", "info"], _), do: data(conn, %{"version" => "fake"})
 
-  defp respond(conn, "GET", ["api", "model"], _), do: data(conn, get(& &1.models))
+  # Like opencode: chat models unless other `types` are asked for, repeating the parameter for each.
+  defp respond(conn, "GET", ["api", "model"], _) do
+    types =
+      for {"types", type} <- URI.query_decoder(conn.query_string), do: type
+
+    types = if types == [], do: ["chat"], else: types
+    data(conn, Enum.filter(get(& &1.models), &((&1["type"] || "chat") in types)))
+  end
 
   defp respond(conn, "GET", ["api", "session"], params) do
     if get(&Map.get(&1, :list_fails, false)),
@@ -351,10 +367,11 @@ defmodule Conductor.FakeOpenCode do
 
   # Like opencode, which finds models per directory, the fake knows none without one.
   defp respond(conn, "POST", ["api", "experimental", "generate", "decisions"], _) do
-    case if(conn.query_params["location"]["directory"],
-           do: get(& &1.decisions),
-           else: {:error, 404}
-         ) do
+    miss? = get(& &1.decision_misses) > 0
+    if miss?, do: update(&%{&1 | decision_misses: &1.decision_misses - 1})
+    directory = conn.query_params["location"]["directory"]
+
+    case if(directory && not miss?, do: get(& &1.decisions), else: {:error, 404}) do
       {:ok, reply} ->
         data(conn, reply)
 

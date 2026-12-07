@@ -1,5 +1,8 @@
 defmodule Conductor.Config.Settings do
-  @moduledoc "The global settings: the role models, the concurrency limit and how long finished workspaces are kept."
+  @moduledoc """
+  The global settings: the role models, the decision model for size suggestions, the concurrency limit and how long
+  finished workspaces are kept.
+  """
   use Ash.Resource, domain: Conductor.Config, data_layer: AshPostgres.DataLayer
 
   postgres do
@@ -24,6 +27,9 @@ defmodule Conductor.Config.Settings do
       allow_nil? false
       default %{}
     end
+
+    # The opencode decision model asked for size suggestions, `%{"providerID" => _, "id" => _}`; none turns them off.
+    attribute :classifier_model, :map, public?: true
 
     attribute :max_concurrent, :integer do
       public? true

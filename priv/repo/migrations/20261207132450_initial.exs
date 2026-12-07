@@ -175,6 +175,7 @@ defmodule Conductor.Repo.Migrations.Initial do
     create table(:settings, primary_key: false) do
       add :id, :bigserial, null: false, primary_key: true
       add :models, :map, null: false, default: %{}
+      add :classifier_model, :map
       add :max_concurrent, :bigint, null: false, default: 3
       add :prune_days, :bigint, null: false, default: 7
     end
