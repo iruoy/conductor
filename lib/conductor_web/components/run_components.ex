@@ -106,6 +106,8 @@ defmodule ConductorWeb.RunComponents do
   @doc "A model reference (`%{\"providerID\", \"id\", \"variant\"}`) as `provider/model`."
   def model_id(%{"providerID" => provider, "id" => id}), do: "#{provider}/#{id}"
   def model_id(%{"id" => id}), do: id
+  # A model as the pi runner kept it.
+  def model_id(%{"provider" => provider, "modelId" => id}), do: "#{provider}/#{id}"
   def model_id(_model), do: "Unknown model"
 
   # ─── Transcript ─────────────────────────────────────────────────────────

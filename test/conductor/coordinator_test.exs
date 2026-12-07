@@ -136,6 +136,15 @@ defmodule Conductor.CoordinatorTest do
     assert {:error, :not_continuable} = Coordinator.message(older.id, "")
   end
 
+  test "a run from the pi runner can be retried, not continued", %{project: project} do
+    pi = %{"head" => %{"provider" => "anthropic", "modelId" => "claude-fable-5-2"}}
+    run = run_fixture(project, "shop-12", %{status: :running, models: pi})
+    {:ok, failed} = Runs.fail(run)
+    refute Runs.continuable?(failed)
+    assert Runs.retryable?(failed)
+    assert ConductorWeb.RunComponents.model_id(pi["head"]) == "anthropic/claude-fable-5-2"
+  end
+
   test "questions wait for an answer", %{tmp_dir: dir, project: project} do
     start_workers(dir)
     {:ok, _} = Coordinator.enqueue(project, "shop-6", snapshot("shop-6", "Ask [fake:ask]"))
