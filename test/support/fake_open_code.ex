@@ -256,10 +256,10 @@ defmodule Conductor.FakeOpenCode do
 
   defp respond(conn, "GET", ["api", "model"], _), do: data(conn, get(& &1.models))
 
-  defp respond(conn, "GET", ["api", "session"], _) do
+  defp respond(conn, "GET", ["api", "session"], params) do
     if get(&Map.get(&1, :list_fails, false)),
       do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
-      else: data(conn, get(&Map.values(&1.sessions)))
+      else: page(conn, get(&Enum.sort_by(Map.values(&1.sessions), fn s -> s["id"] end)), params)
   end
 
   defp respond(conn, "GET", ["api", "session", "active"], _) do
@@ -364,7 +364,11 @@ defmodule Conductor.FakeOpenCode do
   defp respond(conn, _method, _path, _body), do: not_found(conn)
 
   # One page of a session's messages, by opencode's cursor rules.
-  defp message_page(conn, sid, params) do
+  defp message_page(conn, sid, params), do: page(conn, messages(sid), params)
+
+  # A page of `list` (oldest first), as opencode pages its lists: `order` and `limit`, then the `cursor.next` of
+  # the page before.
+  defp page(conn, all, params) do
     {order, after_id} =
       case params["cursor"] do
         nil ->
@@ -374,7 +378,7 @@ defmodule Conductor.FakeOpenCode do
           cursor |> Base.url_decode64!() |> JSON.decode!() |> then(&{&1["order"], &1["id"]})
       end
 
-    list = if order == "asc", do: messages(sid), else: Enum.reverse(messages(sid))
+    list = if order == "asc", do: all, else: Enum.reverse(all)
 
     list =
       if after_id,

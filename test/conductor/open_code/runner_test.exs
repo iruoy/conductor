@@ -405,6 +405,36 @@ defmodule Conductor.OpenCode.RunnerTest do
     eventually(fn -> assert final?.() end)
   end
 
+  test "recovers a run however many sessions the server has", %{run: run, head: head} do
+    run_id = run.id
+
+    others =
+      for n <- 1..550, into: %{} do
+        id = "ses_z" <> String.pad_leading("#{n}", 4, "0")
+        {id, %{"id" => id, "location" => %{"directory" => @cwd}}}
+      end
+
+    session = %{
+      "id" => head,
+      "location" => %{"directory" => @cwd},
+      "metadata" => %{
+        "conductor" => %{"run_id" => run_id, "status" => "running", "models" => @models}
+      }
+    }
+
+    Fake.update(&%{&1 | sessions: Map.put(Map.merge(&1.sessions, others), head, session)})
+
+    Fake.put_messages(head, [
+      Fake.user("msg_start" <> Base.encode16(run_id, case: :lower), "Implement #1")
+    ])
+
+    Fake.update(&%{&1 | active: MapSet.put(&1.active, head)})
+    start_runner()
+    sync()
+
+    assert %{status: :running} = Runner.runs()[run_id]
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id
@@ -533,6 +563,31 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert %{questions: []} = Runner.runs()[run_id]
     assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
     refute Enum.any?(Runner.runs()[run_id].questions, &(&1.qid == qid))
+  end
+
+  test "after a restart, does not resume the sessions of a run being aborted", %{
+    run: run,
+    head: head
+  } do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    sync()
+
+    Fake.update(&Map.put(&1, :interrupt_fails, true))
+    assert :ok = Runner.abort(run_id)
+    refute_received {:run_settled, _, _}
+    stop_supervised!(Runner)
+
+    # The server restarted: the session idles without an end marker, and interrupts go through again.
+    Fake.update(&(&1 |> Map.put(:interrupt_fails, false) |> Map.put(:active, MapSet.new())))
+    start_runner()
+    sync()
+
+    assert Fake.requests("POST", "/api/session/#{head}/prompt") |> Enum.filter(& &1["resume"]) ==
+             []
+
+    assert_receive {:run_settled, ^run_id, %{outcome: "failed", error: "aborted"}}
   end
 
   test "aborts every session of the run", %{run: run, head: head} do

@@ -224,7 +224,7 @@ defmodule Conductor.OpenCode.Runner do
          true <- run.status == :settled || {:error, :not_settled},
          {:ok, prompt} <- resume_prompt(run, id, text),
          :ok <- Server.put_run(run_id, run.models),
-         {:ok, _} <- Client.prompt(run.head, prompt) do
+         {:ok, _} <- prompt_or_drop(run_id, run.head, prompt) do
       run = %{
         run
         | status: :running,
@@ -294,7 +294,19 @@ defmodule Conductor.OpenCode.Runner do
       # The session may be one a start before a restart made, which finished meanwhile: nothing else would decide it.
       {{:ok, :running}, state |> refresh(head) |> evaluate(run_id)}
     else
-      {:error, _} = error -> {error, state}
+      {:error, _} = error ->
+        # The run's subagents were declared for it; a run that does not start has no use for them.
+        Server.drop_run(run_id)
+        {error, state}
+    end
+  end
+
+  # Sends the prompt that resumes a settled run whose subagents were just declared again, and takes them away again
+  # when it is not sent: the run does not go on.
+  defp prompt_or_drop(run_id, session, prompt) do
+    with {:error, _} = error <- Client.prompt(session, prompt) do
+      Server.drop_run(run_id)
+      error
     end
   end
 
@@ -434,24 +446,28 @@ defmodule Conductor.OpenCode.Runner do
     {:noreply, %{state | stream: nil}}
   end
 
-  def handle_info(:reconnect, state) do
-    state = state |> ensure_stream() |> adopt_children()
+  def handle_info(:reconnect, state), do: {:noreply, state |> ensure_stream() |> catch_up()}
 
-    state =
-      Enum.reduce(state.runs, state, fn
-        {_run_id, %{status: :settled}}, state ->
-          state
-
-        {run_id, run}, state ->
-          run.sessions
-          |> Enum.reduce(state, &(&2 |> refresh(&1) |> collect_forms(&1)))
-          |> evaluate(run_id)
-      end)
-
-    {:noreply, state}
-  end
+  # The stream is connected only some time after it is started: what happened until then is read again now.
+  def handle_info({:stream_connected, pid}, %{stream: pid} = state),
+    do: {:noreply, catch_up(state)}
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  # Reads every open run again, for the events the stream did not carry.
+  defp catch_up(state) do
+    state = adopt_children(state)
+
+    Enum.reduce(state.runs, state, fn
+      {_run_id, %{status: :settled}}, state ->
+        state
+
+      {run_id, run}, state ->
+        run.sessions
+        |> Enum.reduce(state, &(&2 |> refresh(&1) |> collect_forms(&1)))
+        |> evaluate(run_id)
+    end)
+  end
 
   defp handle_event(%{"type" => "session.created", "data" => data}, state) do
     with parent when is_binary(parent) <- data["parentID"],
@@ -521,8 +537,10 @@ defmodule Conductor.OpenCode.Runner do
        when type in ~w(session.execution.succeeded session.execution.failed session.execution.interrupted) do
     sid = data["sessionID"]
 
+    # Its shells are over too, also one whose call ended without an event of its own.
     state =
       state
+      |> update_session(sid, &%{&1 | shells: %{}})
       |> live(sid, &%{&1 | "busy" => false, "streaming" => nil, "output" => %{}})
       |> refresh(sid)
 
@@ -712,7 +730,7 @@ defmodule Conductor.OpenCode.Runner do
   # to resume, so every interrupted session of an open run is resumed; forms that went with the old process are
   # dropped (the agent asks again).
   defp recover(state) do
-    case Client.list_sessions(limit: 500) do
+    case Client.sessions() do
       {:ok, sessions} ->
         heads =
           for s <- sessions,
@@ -780,7 +798,7 @@ defmodule Conductor.OpenCode.Runner do
 
   # Tracks the subagent sessions of open runs that the runner missed the `session.created` event of.
   defp adopt_children(state) do
-    case Client.list_sessions(limit: 500) do
+    case Client.sessions() do
       {:ok, sessions} ->
         for %{"id" => sid, "parentID" => parent} = s <- sessions,
             is_binary(parent),
@@ -815,10 +833,15 @@ defmodule Conductor.OpenCode.Runner do
 
   # Resumes the sessions of the run that the server left interrupted. Nothing else would wake them, so when the
   # server cannot say or does not take the prompt, it tries again later; a resumed session is active, or no longer
-  # interrupted, the next time.
+  # interrupted, the next time. An aborted run is not resumed: its sessions are to stay interrupted.
   defp resume_interrupted(state, run_id) do
-    run = state.runs[run_id]
+    case state.runs[run_id] do
+      %{aborted: true} -> state
+      run -> resume_sessions(state, run_id, run)
+    end
+  end
 
+  defp resume_sessions(state, run_id, run) do
     failures =
       case Client.active_sessions() do
         {:ok, active} when is_map(active) ->
@@ -852,18 +875,18 @@ defmodule Conductor.OpenCode.Runner do
     end
   end
 
+  # Only what the server says is gone is dropped: when it cannot list the forms of a session, every question stays.
   defp drop_gone_forms(state, run_id) do
     run = state.runs[run_id]
+    listed = Enum.map(run.sessions, &Client.forms/1)
 
-    open =
-      run.sessions
-      |> Enum.flat_map(fn sid ->
-        case Client.forms(sid) do
-          {:ok, forms} -> Enum.map(forms, & &1["id"])
-          _ -> []
-        end
-      end)
-      |> MapSet.new()
+    if Enum.all?(listed, &match?({:ok, forms} when is_list(forms), &1)),
+      do: drop_unlisted_forms(state, run_id, run, listed),
+      else: state
+  end
+
+  defp drop_unlisted_forms(state, run_id, run, listed) do
+    open = for {:ok, forms} <- listed, form <- forms, into: MapSet.new(), do: form["id"]
 
     questions =
       Map.reject(run.questions, fn {qid, q} ->
@@ -919,7 +942,7 @@ defmodule Conductor.OpenCode.Runner do
     with %{} = session <- state.sessions[sid],
          {:ok, new, cursor} <- Client.messages_after(sid, session.cursor) do
       new_ids = MapSet.new(new, & &1["id"])
-      {reread, retry} = reread(sid, session.open, new_ids)
+      {reread, retry, gone} = reread(sid, session.open, new_ids)
       messages = Enum.map(reread ++ new, &Feed.clean/1)
       hashes = Map.new(messages, &{&1["id"], :erlang.phash2(&1)})
       changed = Enum.reject(messages, &(session.sent[&1["id"]] == hashes[&1["id"]]))
@@ -944,7 +967,7 @@ defmodule Conductor.OpenCode.Runner do
           session
           | sent: Map.merge(session.sent, hashes),
             cursor: cursor,
-            open: Enum.uniq(retry ++ open_ids(session.open, messages)),
+            open: Enum.uniq(retry ++ open_ids(session.open -- gone, messages)),
             attached: true
         })
 
@@ -963,16 +986,16 @@ defmodule Conductor.OpenCode.Runner do
   end
 
   # The open messages as they are now, but for those the new page holds already; one that is gone is dropped.
-  # Returns the messages read and the ids to read again: one that could not be read stays open, whatever came
-  # after it; one the server no longer has is dropped.
+  # Returns the messages read, the ids to read again and the ids that are gone: one that could not be read stays
+  # open, whatever came after it; one the server no longer has is dropped.
   defp reread(sid, open, new_ids) do
     open
     |> Enum.reject(&MapSet.member?(new_ids, &1))
-    |> Enum.reduce({[], []}, fn id, {read, retry} ->
+    |> Enum.reduce({[], [], []}, fn id, {read, retry, gone} ->
       case Client.message(sid, id) do
-        {:ok, message} -> {read ++ [message], retry}
-        {:error, "opencode HTTP 404" <> _} -> {read, retry}
-        {:error, _} -> {read, retry ++ [id]}
+        {:ok, message} -> {read ++ [message], retry, gone}
+        {:error, "opencode HTTP 404" <> _} -> {read, retry, gone ++ [id]}
+        {:error, _} -> {read, retry ++ [id], gone}
       end
     end)
   end
@@ -1008,12 +1031,21 @@ defmodule Conductor.OpenCode.Runner do
     %{live | "busy" => true, "streaming" => Map.update!(streaming, key, &(&1 <> (delta || "")))}
   end
 
+  # A call reports progress more than once: a shell that is watched already keeps its cursor, or its output would
+  # be read, and shown, again from the start.
   defp watch_shell(state, sid, call_id, shell) do
+    watched = %{shell: shell, cursor: 0}
+
     state
-    |> update_session(
-      sid,
-      &%{&1 | shells: Map.put(&1.shells, call_id, %{shell: shell, cursor: 0})}
-    )
+    |> update_session(sid, fn session ->
+      shells =
+        Map.update(session.shells, call_id, watched, fn
+          %{shell: ^shell} = known -> known
+          _other -> watched
+        end)
+
+      %{session | shells: shells}
+    end)
     |> schedule({:shells, sid}, {:poll_shells, sid}, @shell_interval)
   end
 
@@ -1043,10 +1075,17 @@ defmodule Conductor.OpenCode.Runner do
     end
   end
 
+  # The last bytes of the output, from the start of a character: a cut inside one would leave invalid UTF-8, which
+  # the page cannot be sent.
   defp tail(text) when byte_size(text) > @output_max,
-    do: binary_part(text, byte_size(text) - @output_max, @output_max)
+    do: text |> binary_part(byte_size(text) - @output_max, @output_max) |> drop_continuation()
 
   defp tail(text), do: text
+
+  defp drop_continuation(<<byte, rest::binary>>) when byte in 0x80..0xBF,
+    do: drop_continuation(rest)
+
+  defp drop_continuation(text), do: text
 
   defp schedule(state, key, message, after_ms) do
     if Map.has_key?(state.timers, key) do
@@ -1077,10 +1116,20 @@ defmodule Conductor.OpenCode.Runner do
     Client.event_request()
     |> Req.get(
       into: fn {:data, data}, {req, resp} ->
+        # The first data says the stream is connected: from then on no event is missed.
+        unless Req.Response.get_private(resp, :connected, false),
+          do: send(runner, {:stream_connected, self()})
+
         buffer = Req.Response.get_private(resp, :sse_buffer, "") <> data
         {events, rest} = split_events(buffer)
         for event <- events, do: send(runner, {:opencode_event, event})
-        {:cont, {req, Req.Response.put_private(resp, :sse_buffer, rest)}}
+
+        resp =
+          resp
+          |> Req.Response.put_private(:connected, true)
+          |> Req.Response.put_private(:sse_buffer, rest)
+
+        {:cont, {req, resp}}
       end
     )
     |> case do

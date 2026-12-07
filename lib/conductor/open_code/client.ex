@@ -16,7 +16,26 @@ defmodule Conductor.OpenCode.Client do
 
   def update_session(id, attrs), do: request(:patch, "/api/session/#{id}", json: attrs)
 
-  def list_sessions(params \\ []), do: get("/api/session", params)
+  @page 200
+
+  @doc "Every session on the server, oldest first, read a page at a time."
+  def sessions, do: sessions(nil, [])
+
+  defp sessions(cursor, acc) do
+    params = if cursor, do: [cursor: cursor, limit: @page], else: [order: "asc", limit: @page]
+
+    case request(:get, "/api/session", params: params) do
+      {:ok, %{"data" => page} = body} ->
+        next = get_in(body, ["cursor", "next"])
+
+        if length(page) == @page and next not in [nil, cursor],
+          do: sessions(next, acc ++ page),
+          else: {:ok, acc ++ page}
+
+      {:error, _} = error ->
+        error
+    end
+  end
 
   def active_sessions, do: get("/api/session/active", [])
 
@@ -40,8 +59,6 @@ defmodule Conductor.OpenCode.Client do
   cursor reads from the start. The cursor is opencode's own, opaque: it marks the last message read.
   """
   def messages_after(session, cursor), do: messages_after(session, cursor, [])
-
-  @page 200
 
   defp messages_after(session, cursor, acc) do
     params = if cursor, do: [cursor: cursor, limit: @page], else: [order: "asc", limit: @page]
