@@ -793,18 +793,19 @@ defmodule ConductorWeb.RunComponents do
     error = get_in(state, ["error", "message"])
     exit_code = if name == "shell" and status == "completed", do: shell_exit(state)
 
+    # A running command shows what it put out last; a result shows from its start.
     output =
       cond do
-        status in ["streaming", "running", "pending"] -> assigns.output || ""
-        error -> Enum.join(Enum.reject([result, error], &blank?/1), "\n")
-        true -> result
+        status in ["streaming", "running", "pending"] -> tail_text(assigns.output, @output_max)
+        error -> truncate(Enum.join(Enum.reject([result, error], &blank?/1), "\n"), @output_max)
+        true -> truncate(result, @output_max)
       end
 
     assigns =
       assign(assigns,
         name: name,
         args: args,
-        output: truncate(output, @output_max),
+        output: output,
         diff: if(name == "edit" and status == "completed", do: edit_diff(args)),
         streaming: status in ["streaming", "running", "pending"],
         done: status == "completed",
@@ -1368,7 +1369,28 @@ defmodule ConductorWeb.RunComponents do
     Phoenix.HTML.raw("<p>" <> String.replace(html, "\n", "<br>\n") <> "</p>")
   end
 
+  @doc "The start of a text, at most `max` bytes of it and only whole characters, marked when there was more."
   def truncate(nil, _), do: ""
   def truncate(text, max) when byte_size(text) <= max, do: text
-  def truncate(text, max), do: binary_part(text, 0, max) <> "\n… (truncated)"
+  def truncate(text, max), do: whole_end(binary_part(text, 0, max), 3) <> "\n… (truncated)"
+
+  @doc "The end of a text, as output that is still coming in shows: its last `max` bytes, from a whole character."
+  def tail_text(nil, _), do: ""
+  def tail_text(text, max) when byte_size(text) <= max, do: text
+
+  def tail_text(text, max),
+    do: "… (truncated)\n" <> whole_start(binary_part(text, byte_size(text) - max, max))
+
+  # A byte cut can split a character, and text that is not valid UTF-8 cannot be sent to the page: the bytes of a
+  # character cut off at the end (at most three) or at the start (continuation bytes) go.
+  defp whole_end(text, 0), do: text
+
+  defp whole_end(text, tries) do
+    if text == "" or String.valid?(text),
+      do: text,
+      else: whole_end(binary_part(text, 0, byte_size(text) - 1), tries - 1)
+  end
+
+  defp whole_start(<<byte, rest::binary>>) when byte in 0x80..0xBF, do: whole_start(rest)
+  defp whole_start(text), do: text
 end

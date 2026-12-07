@@ -372,6 +372,16 @@ defmodule ConductorWeb.RunComponentsTest do
     end
   end
 
+  test "cut output keeps whole characters: the start of a result, the end of running output" do
+    text = String.duplicate("✓", 5)
+
+    assert truncate(text, 7) == "✓✓\n… (truncated)"
+    assert tail_text(text, 7) == "… (truncated)\n✓✓"
+    assert String.valid?(truncate(text, 8)) and String.valid?(tail_text(text, 8))
+    assert truncate("short", 10) == "short" and tail_text("short", 10) == "short"
+    assert tail_text(nil, 10) == ""
+  end
+
   test "notes, compactions, stops, retries, errors and unknown kinds" do
     note = %{
       id: "n",

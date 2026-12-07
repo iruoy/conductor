@@ -1073,7 +1073,7 @@ defmodule ConductorWeb.RunLive do
       for {id, output} <- (live || %{})["output"] || %{},
           output != "",
           not MapSet.member?(calls, id),
-          do: {id, truncate(output, 8000)}
+          do: {id, tail_text(output, 8000)}
 
     busy =
       case live do
