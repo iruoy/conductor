@@ -10,8 +10,10 @@ defmodule Conductor.Application do
         Conductor.Repo,
         {Ecto.Migrator,
          repos: Application.fetch_env!(:conductor, :ecto_repos), skip: skip_migrations?()},
-        {Phoenix.PubSub, name: Conductor.PubSub}
-      ] ++ workers() ++ [ConductorWeb.Endpoint]
+        {Phoenix.PubSub, name: Conductor.PubSub},
+        # Before the workers: opencode's config names the endpoint's URL for Conductor's MCP server.
+        ConductorWeb.Endpoint
+      ] ++ workers()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Conductor.Supervisor)
   end
