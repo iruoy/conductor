@@ -1,7 +1,7 @@
 defmodule ConductorWeb.ConfigLive do
   use ConductorWeb, :live_view
   alias Conductor.{Config, GitHub}
-  alias Conductor.OpenCode.Runner
+  alias Conductor.OpenCode.{Integrations, Runner}
   alias Conductor.Config.{Project, Repository, Settings}
   alias AshPhoenix.Form
 
@@ -13,10 +13,12 @@ defmodule ConductorWeb.ConfigLive do
      socket
      |> assign(page_title: "Config", models: [], decision_models: [], models_error: nil)
      |> assign_settings(settings)
+     |> assign(integrations: [], integrations_error: nil, connect_form: nil, attempt: nil)
      |> assign(repo_form: nil, github_repos: nil, github_repos_error: nil)
      |> assign(project_form: nil, github_projects: nil, github_projects_error: nil)
      |> load_lists()
-     |> load_models()}
+     |> load_models()
+     |> load_integrations()}
   end
 
   @impl true
@@ -108,6 +110,13 @@ defmodule ConductorWeb.ConfigLive do
             </div>
           </.form>
         </section>
+
+        <ConductorWeb.ProviderComponents.providers_section
+          integrations={@integrations}
+          integrations_error={@integrations_error}
+          connect_form={@connect_form}
+          attempt={@attempt}
+        />
 
         <section id="repos-section" class="rounded-lg border border-base-300 bg-base-100">
           <header class="flex h-11 items-center gap-2 px-4">
@@ -475,6 +484,90 @@ defmodule ConductorWeb.ConfigLive do
     end
   end
 
+  ## Providers
+
+  def handle_event("new_connection", _params, socket),
+    do: {:noreply, assign(socket, connect_form: to_form(%{}, as: :connect))}
+
+  def handle_event("cancel_connection", _params, socket),
+    do: {:noreply, assign(socket, connect_form: nil)}
+
+  # The key is left out of what the form keeps: it is only read when the form is sent.
+  def handle_event("change_connection", %{"connect" => params} = event, socket) do
+    params =
+      case event["_target"] do
+        ["connect", "integration"] -> Map.take(params, ["integration"])
+        _ -> Map.delete(params, "api_key")
+      end
+
+    {:noreply, assign(socket, connect_form: to_form(params, as: :connect))}
+  end
+
+  def handle_event("connect", %{"connect" => params}, socket) do
+    form = to_form(Map.delete(params, "api_key"), as: :connect)
+
+    case ConductorWeb.ProviderComponents.chosen(socket.assigns.integrations, form) do
+      %{integration: integration, method: method} when not is_nil(method) ->
+        name = integration["name"]
+
+        case Integrations.connect(integration["id"], method, params["fields"], params["api_key"]) do
+          :ok ->
+            {:noreply, connected(socket, name)}
+
+          {:oauth, attempt} ->
+            send(self(), :poll_sign_in)
+
+            {:noreply,
+             assign(socket, attempt: %{integration: integration["id"], name: name, data: attempt})}
+
+          {:error, reason} ->
+            {:noreply,
+             socket
+             |> assign(connect_form: form)
+             |> put_flash(:error, "Could not connect #{name}: #{reason}")}
+        end
+
+      _ ->
+        {:noreply, put_flash(socket, :error, "Choose a provider and how to log in")}
+    end
+  end
+
+  def handle_event(
+        "complete_sign_in",
+        %{"code" => code},
+        %{assigns: %{attempt: attempt}} = socket
+      )
+      when not is_nil(attempt) do
+    case Integrations.complete_oauth(
+           attempt.integration,
+           attempt.data["attemptID"],
+           String.trim(code)
+         ) do
+      :ok ->
+        send(self(), :poll_sign_in)
+        {:noreply, socket}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, "The sign-in did not go through: #{reason}")}
+    end
+  end
+
+  def handle_event("cancel_sign_in", _params, %{assigns: %{attempt: attempt}} = socket) do
+    if attempt, do: Integrations.cancel_oauth(attempt.integration, attempt.data["attemptID"])
+    {:noreply, assign(socket, attempt: nil)}
+  end
+
+  def handle_event("remove_connection", %{"id" => id}, socket) do
+    case Integrations.remove(id) do
+      :ok ->
+        {:noreply,
+         socket |> load_integrations() |> load_models() |> put_flash(:info, "Login removed")}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, "Could not remove the login: #{reason}")}
+    end
+  end
+
   ## Repositories
 
   def handle_event("edit_repo", %{"id" => id}, socket) do
@@ -569,7 +662,48 @@ defmodule ConductorWeb.ConfigLive do
     end
   end
 
+  # A sign-in in the browser is asked after every two seconds until it is finished, failed or cancelled.
+  @impl true
+  def handle_info(:poll_sign_in, %{assigns: %{attempt: nil}} = socket), do: {:noreply, socket}
+
+  def handle_info(:poll_sign_in, %{assigns: %{attempt: attempt}} = socket) do
+    case Integrations.oauth_status(attempt.integration, attempt.data["attemptID"]) do
+      :pending ->
+        Process.send_after(self(), :poll_sign_in, 2_000)
+        {:noreply, socket}
+
+      :complete ->
+        {:noreply, connected(socket, attempt.name)}
+
+      {:failed, message} ->
+        {:noreply,
+         socket
+         |> assign(attempt: nil)
+         |> put_flash(:error, "Signing in to #{attempt.name} failed: #{message}")}
+    end
+  end
+
   ## Helpers
+
+  # A provider just connected: its models are offered right away.
+  defp connected(socket, name) do
+    socket
+    |> assign(connect_form: nil, attempt: nil)
+    |> load_integrations()
+    |> load_models()
+    |> put_flash(:info, "#{name} connected")
+  end
+
+  defp load_integrations(socket) do
+    if connected?(socket) do
+      case Integrations.list() do
+        {:ok, integrations} -> assign(socket, integrations: integrations, integrations_error: nil)
+        {:error, reason} -> assign(socket, integrations_error: reason)
+      end
+    else
+      socket
+    end
+  end
 
   defp assign_settings(socket, settings) do
     socket

@@ -9,7 +9,7 @@ opencode 2.4). To opt in, choose one as **Size suggestions model** in the settin
 suggestions off again. The choice applies to runs provisioned after it is saved.
 
 The list holds the decision models (catalog `type` `decision`) of the providers connected in Conductor's opencode
-database (see the README's `opencode auth login` line), which opencode only lists when asked for that type. Chat
+database (Providers on `/config`), which opencode only lists when asked for that type. Chat
 models are refused for decisions ("is a chat model, not a decision model"). In opencode 2.4.5:
 
 - `openrouter/perplexity/pplx-decider-v1.3:free` and `opencode/jev-1.13-free` are free, and answered;

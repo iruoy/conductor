@@ -37,11 +37,102 @@ defmodule Conductor.FakeOpenCode do
           # Plugin lists answered empty first, as by an opencode still loading them: until then the model list holds
           # only the first model, as opencode's lacks the providers that plugins add.
           plugin_misses: Keyword.get(opts, :plugin_misses, 0),
-          models: Keyword.get(opts, :models, default_models())
+          models: Keyword.get(opts, :models, default_models()),
+          integrations: Keyword.get(opts, :integrations, default_integrations()),
+          # OAuth sign-ins under way: attempt id => %{integration, status}.
+          attempts: %{}
         }
       end,
       name: __MODULE__
     )
+  end
+
+  @doc """
+  Providers covering each kind of login: OpenRouter connected with a key, OpenAI with a key or a sign-in, Claude
+  Agent through another tool's login, Azure with a key and a field first, and one read only from the environment.
+  """
+  def default_integrations do
+    [
+      %{
+        "id" => "openrouter",
+        "name" => "OpenRouter",
+        "methods" => [%{"type" => "key"}, %{"type" => "env", "names" => ["OPENROUTER_API_KEY"]}],
+        "connections" => [
+          %{"type" => "credential", "id" => "cred_or", "label" => "API key", "method" => "key"}
+        ]
+      },
+      %{
+        "id" => "openai",
+        "name" => "OpenAI",
+        "methods" => [
+          %{"type" => "key"},
+          %{"type" => "env", "names" => ["OPENAI_API_KEY"]},
+          %{"id" => "chatgpt", "type" => "oauth", "label" => "Sign in with ChatGPT"}
+        ],
+        "connections" => []
+      },
+      %{
+        "id" => "claude-agent",
+        "name" => "Claude Agent",
+        "methods" => [
+          %{"id" => "claude-login", "type" => "external", "label" => "Claude Code login"}
+        ],
+        "connections" => []
+      },
+      %{
+        "id" => "azure",
+        "name" => "Azure",
+        "methods" => [
+          %{
+            "type" => "key",
+            "form" => [
+              %{
+                "key" => "resourceName",
+                "title" => "Azure resource name",
+                "required" => true,
+                "type" => "string"
+              }
+            ]
+          }
+        ],
+        "connections" => []
+      },
+      %{
+        "id" => "envonly",
+        "name" => "Env Only",
+        "methods" => [%{"type" => "env", "names" => ["ENVONLY_KEY"]}],
+        "connections" => []
+      }
+    ]
+  end
+
+  @doc "Ends an OAuth sign-in under way as the provider would: `:complete` stores the login, or `{:failed, message}`."
+  def finish_sign_in(attempt, :complete) do
+    update(fn state ->
+      %{integration: integration} = state.attempts[attempt]
+
+      state
+      |> put_in([:attempts, attempt, :status], "complete")
+      |> add_connection(integration, "Signed in", "oauth")
+    end)
+  end
+
+  def finish_sign_in(attempt, {:failed, message}),
+    do: update(&put_in(&1, [:attempts, attempt, :status], {"failed", message}))
+
+  defp add_connection(state, integration, label, method) do
+    id =
+      "cred_#{map_size(state.attempts) + length(Enum.flat_map(state.integrations, & &1["connections"]))}"
+
+    connection = %{"type" => "credential", "id" => id, "label" => label, "method" => method}
+
+    update_in(state.integrations, fn integrations ->
+      for i <- integrations do
+        if i["id"] == integration,
+          do: Map.update!(i, "connections", &(&1 ++ [connection])),
+          else: i
+      end
+    end)
   end
 
   def default_models do
@@ -396,7 +487,75 @@ defmodule Conductor.FakeOpenCode do
   defp respond(conn, "GET", ["api", "shell", _shell, "output"], _),
     do: data(conn, %{"output" => "", "cursor" => 0, "size" => 0, "truncated" => false})
 
-  defp respond(conn, "POST", ["api", "location", "reload"], _), do: data(conn, %{})
+  defp respond(conn, "GET", ["api", "integration"], _), do: data(conn, get(& &1.integrations))
+
+  # A key is refused when it is "bad", as a provider would refuse it.
+  defp respond(conn, "POST", ["api", "integration", id, "connect", "key"], body) do
+    if body["key"] == "bad" do
+      conn |> Plug.Conn.put_status(400) |> Req.Test.json(%{"message" => "The key was refused"})
+    else
+      update(&add_connection(&1, id, "API key", "key"))
+      data(conn, %{})
+    end
+  end
+
+  defp respond(conn, "POST", ["api", "integration", id, "connect", "external"], _) do
+    update(&add_connection(&1, id, "External login", "external"))
+    data(conn, %{})
+  end
+
+  defp respond(conn, "POST", ["api", "integration", id, "connect", "oauth"], _) do
+    attempt = "att_#{tick()}"
+    update(&put_in(&1, [:attempts, attempt], %{integration: id, status: "pending"}))
+
+    data(conn, %{
+      "attemptID" => attempt,
+      "url" => "https://auth.example.test/device",
+      "instructions" => "Enter code WXYZ-1234",
+      "mode" => "auto",
+      "paste" => true,
+      "time" => %{"created" => 0, "expires" => 0}
+    })
+  end
+
+  defp respond(conn, "GET", ["api", "integration", _id, "connect", "oauth", attempt], _) do
+    case get(& &1.attempts[attempt]) do
+      %{status: {"failed", message}} -> data(conn, %{"status" => "failed", "message" => message})
+      %{status: status} -> data(conn, %{"status" => status})
+      nil -> not_found(conn)
+    end
+  end
+
+  # A pasted address finishes the sign-in when it is "good".
+  defp respond(
+         conn,
+         "POST",
+         ["api", "integration", _id, "connect", "oauth", attempt, "complete"],
+         body
+       ) do
+    if body["code"] == "good" do
+      finish_sign_in(attempt, :complete)
+      data(conn, %{})
+    else
+      conn |> Plug.Conn.put_status(400) |> Req.Test.json(%{"message" => "That code is not valid"})
+    end
+  end
+
+  defp respond(conn, "DELETE", ["api", "integration", _id, "connect", "oauth", attempt], _) do
+    update(&%{&1 | attempts: Map.delete(&1.attempts, attempt)})
+    data(conn, %{})
+  end
+
+  defp respond(conn, "DELETE", ["api", "credential", credential], _) do
+    update(fn state ->
+      update_in(state.integrations, fn integrations ->
+        for i <- integrations,
+            do: Map.update!(i, "connections", &Enum.reject(&1, fn c -> c["id"] == credential end))
+      end)
+    end)
+
+    data(conn, %{})
+  end
 
   defp respond(conn, _method, _path, _body), do: not_found(conn)
 

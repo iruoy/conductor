@@ -31,17 +31,17 @@ mix phx.server   # http://localhost:4000, and Conductor's own opencode server on
 
 Conductor needs the `opencode` executable (v2) on the `PATH`. It starts its own server with its own config and
 database under `data/opencode`, so its runs stay out of your own opencode history and ignore your global opencode
-setup and the repositories' `.opencode/` config. That database holds its own logins, too: `opencode auth login`
-alone does not reach it. Connect the integrations Conductor should use (Claude Agent, OpenAI, OpenCode, ...) against
-it, from the project root:
+setup and the repositories' `.opencode/` config. That database holds its own logins, too: your own `opencode auth
+login` does not reach it. Connect the providers Conductor should use (Claude Agent, OpenAI, OpenCode, ...) under
+Providers on `/config`, with an API key, a sign-in in the browser, or another tool's login (Claude Code's for Claude
+Agent), and remove them there. A provider's API key in the environment (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`,
+...) works as well. The terminal still works, from the project root:
 
 ```sh
 XDG_CONFIG_HOME=$PWD/data/opencode/xdg OPENCODE_DB=$PWD/data/opencode/opencode.db opencode auth login --standalone
 ```
 
-(`opencode auth list` with the same variables shows what it has.) A provider's API key in the environment
-(`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, ...) works as well. Pick the head and per-complexity models, and their
-variants (reasoning effort), on `/config`.
+Pick the head and per-complexity models, and their variants (reasoning effort), on `/config`.
 Optional [missing-Size classifier suggestions](docs/complexity-classifier.md) are shadow-only and disabled by default.
 
 ### Local environment variables

@@ -103,6 +103,9 @@ config :logger, :default_formatter,
 
 config :phoenix, :json_library, JSON
 
+# Never log a provider key or sign-in code typed on /config, nor a password.
+config :phoenix, :filter_parameters, ["password", "api_key", "code"]
+
 # syntect highlights every language without a native Makeup lexer (see ConductorWeb.CodeHighlight), Erlang included.
 config :makeup_syntect, excluded_languages: ["elixir", "html_eex"]
 

@@ -71,7 +71,9 @@ defmodule ConductorWeb.CoreComponents do
   attr :label, :string, default: nil
   attr :value, :any
 
-  attr :type, :string, default: "text", values: ~w(checkbox number radio select text textarea)
+  attr :type, :string,
+    default: "text",
+    values: ~w(checkbox number password radio select text textarea)
 
   attr :checked_value, :string,
     default: nil,
@@ -88,7 +90,7 @@ defmodule ConductorWeb.CoreComponents do
   attr :prompt, :string, default: nil, doc: "the prompt for select inputs"
   attr :options, :list, doc: "the options to pass to Phoenix.HTML.Form.options_for_select/2"
   attr :class, :any, default: nil, doc: "the checkbox's classes, instead of the default ones"
-  attr :rest, :global, include: ~w(disabled form max min placeholder rows step)
+  attr :rest, :global, include: ~w(autocomplete disabled form list max min placeholder rows step)
 
   def input(%{field: %Phoenix.HTML.FormField{} = field} = assigns) do
     errors = if Phoenix.Component.used_input?(field), do: field.errors, else: []
