@@ -369,6 +369,25 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
   end
 
+  test "writes the run to its session again when the write failed", %{run: run, head: head} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    sync()
+
+    Fake.update(&Map.put(&1, :update_fails, true))
+    assert :ok = Runner.abort(run_id)
+    assert_receive {:run_settled, ^run_id, %{error: "aborted"}}
+    assert get_in(Fake.get(& &1.sessions[head]), ["metadata", "conductor", "status"]) == "running"
+
+    Fake.update(&Map.put(&1, :update_fails, false))
+
+    eventually(fn ->
+      assert %{"status" => "settled", "aborted" => true} =
+               get_in(Fake.get(& &1.sessions[head]), ["metadata", "conductor"])
+    end)
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id

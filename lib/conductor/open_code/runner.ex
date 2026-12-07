@@ -401,6 +401,11 @@ defmodule Conductor.OpenCode.Runner do
     end
   end
 
+  def handle_info({:save, run_id}, state) do
+    state = %{state | timers: Map.delete(state.timers, {:save, run_id})}
+    {:noreply, if(state.runs[run_id], do: write_metadata(state, run_id), else: state)}
+  end
+
   def handle_info(:recover, state) do
     state = %{state | timers: Map.delete(state.timers, :recover)}
     {:noreply, recover(state)}
@@ -1093,17 +1098,23 @@ defmodule Conductor.OpenCode.Runner do
 
   defp put_run(state, run_id, run), do: %{state | runs: Map.put(state.runs, run_id, run)}
 
-  # Keeps the run in memory and in the head session's metadata, which outlives Phoenix.
+  # Keeps the run in memory and in the head session's metadata, which outlives Phoenix. A failed write is tried
+  # again with the run as it is then, so a restart does not bring back what was already acknowledged.
   defp save(state, run_id, run) do
+    state |> put_run(run_id, run) |> write_metadata(run_id)
+  end
+
+  defp write_metadata(state, run_id) do
+    run = state.runs[run_id]
+
     case Client.update_session(run.head, %{metadata: %{"conductor" => metadata(run_id, run)}}) do
       {:ok, _} ->
-        :ok
+        state
 
       {:error, reason} ->
         Logger.warning("opencode runner could not save #{run_id}: #{inspect(reason)}")
+        schedule(state, {:save, run_id}, {:save, run_id}, @evaluate_retry)
     end
-
-    put_run(state, run_id, run)
   end
 
   defp metadata(run_id, run) do

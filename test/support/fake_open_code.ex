@@ -282,8 +282,12 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "PATCH", ["api", "session", sid], body) do
-    update(&update_in(&1.sessions[sid], fn s -> Map.merge(s || %{}, body) end))
-    data(conn, get(& &1.sessions[sid]))
+    if get(&Map.get(&1, :update_fails, false)) do
+      conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"})
+    else
+      update(&update_in(&1.sessions[sid], fn s -> Map.merge(s || %{}, body) end))
+      data(conn, get(& &1.sessions[sid]))
+    end
   end
 
   defp respond(conn, "GET", ["api", "session", sid, "message"], params) do
