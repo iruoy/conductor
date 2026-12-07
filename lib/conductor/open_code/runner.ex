@@ -379,7 +379,7 @@ defmodule Conductor.OpenCode.Runner do
   end
 
   def handle_info(:reconnect, state) do
-    state = ensure_stream(state)
+    state = state |> ensure_stream() |> adopt_children()
 
     state =
       Enum.reduce(state.runs, state, fn
@@ -667,6 +667,30 @@ defmodule Conductor.OpenCode.Runner do
     Enum.reduce(children, state, fn child, state ->
       track_session(state, child["id"], run_id, "sub:" <> (child["title"] || child["id"]))
     end)
+  end
+
+  # Tracks the subagent sessions of open runs that the runner missed the `session.created` event of.
+  defp adopt_children(state) do
+    case Client.list_sessions(limit: 500) do
+      {:ok, sessions} ->
+        for %{"id" => sid, "parentID" => parent} = s <- sessions,
+            is_binary(parent),
+            not Map.has_key?(state.sessions, sid),
+            %{run_id: run_id} <- [state.sessions[parent]],
+            state.runs[run_id].status != :settled,
+            reduce: state do
+          state ->
+            run = state.runs[run_id]
+
+            state
+            |> put_run(run_id, %{run | sessions: run.sessions ++ [sid]})
+            |> track_session(sid, run_id, "sub:" <> (s["title"] || s["agent"] || sid))
+        end
+
+      {:error, reason} ->
+        Logger.warning("opencode runner could not list sessions: #{inspect(reason)}")
+        state
+    end
   end
 
   defp recover_run(state, _run_id, %{status: :settled}), do: state

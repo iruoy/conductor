@@ -99,6 +99,22 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert length(Runs.list_events(run.id)) == 3
   end
 
+  test "after reconnecting, tracks subagents it missed the start of", %{run: run, head: head} do
+    runner = start_runner()
+    {:ok, _} = Runner.start_run(run.id, @cwd, "Implement #1 [fake:hang]", @models)
+
+    # Created while the event stream was down: no session.created reaches the runner.
+    child = %{"id" => "ses_missed", "parentID" => head, "title" => "Subtask #2"}
+    Fake.update(&put_in(&1.sessions["ses_missed"], child))
+    Fake.put_messages("ses_missed", [Fake.user("msg_sub", "Implement #2")])
+    sync()
+    assert Runner.run_of_session("ses_missed") == nil
+
+    send(runner, :reconnect)
+    assert Runner.run_of_session("ses_missed") == run.id
+    assert ["sub:Subtask #2"] = for({"ses_missed", role} <- Runs.conversations(run.id), do: role)
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id
