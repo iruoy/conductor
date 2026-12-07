@@ -18,9 +18,9 @@ defmodule Conductor.Repo.Migrations.OpencodeRunner do
   end
 
   def down do
-    alter table(:run_events) do
-      modify :conversation, :bigint
-    end
+    # pi numbered its conversations; opencode's (session ids, `conductor`) have no number to go back to.
+    execute "DELETE FROM run_events WHERE conversation !~ '^[0-9]+$'"
+    execute "ALTER TABLE run_events ALTER COLUMN conversation TYPE bigint USING conversation::bigint"
 
     alter table(:questions) do
       remove :form
