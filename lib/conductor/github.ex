@@ -213,12 +213,15 @@ defmodule Conductor.GitHub do
          do: :ok
   end
 
-  @doc "Moves an issue to the option of the project's Status field named `status`. A no-op when it is already there."
-  def transition(project, number, status) do
+  @doc """
+  Moves an issue to the option of the project's Status field named `status`. A no-op when it is already there.
+  An issue that is not in the project is an error, or `{:ok, :not_in_project}` with `missing: :skip`.
+  """
+  def transition(project, number, status, opts \\ []) do
     with {:ok, meta} <- meta(project),
          {:ok, data} <- graphql(@item_query, repo_variables(project.repo, number)),
          %{} = issue <- get_in(data, ["repository", "issue"]) || not_found(project, number),
-         %{} = item <- project_item(meta, issue) || {:error, "##{number} is not in the project"} do
+         %{} = item <- project_item(meta, issue) || missing(number, opts) do
       option = Enum.find(meta.statuses, &same?(&1["name"], status))
 
       cond do
@@ -239,6 +242,12 @@ defmodule Conductor.GitHub do
           with {:ok, _} <- graphql(@set_status_mutation, variables), do: {:ok, :transitioned}
       end
     end
+  end
+
+  defp missing(number, opts) do
+    if opts[:missing] == :skip,
+      do: {:ok, :not_in_project},
+      else: {:error, "##{number} is not in the project"}
   end
 
   defp meta(project) do

@@ -1,5 +1,8 @@
 defmodule ConductorWeb.OpenCodeMCPTest do
-  use ConductorWeb.ConnCase, async: true
+  use ConductorWeb.ConnCase, async: false
+  import Conductor.Fixtures
+  alias Conductor.FakeOpenCode, as: Fake
+  alias Conductor.OpenCode.Runner
 
   defp rpc(conn, body, token \\ "test-mcp-token") do
     conn
@@ -52,5 +55,49 @@ defmodule ConductorWeb.OpenCodeMCPTest do
              json_response(rpc(conn, call), 200)
 
     assert text =~ "does not belong to a Conductor run"
+  end
+
+  test "closes a done sub-issue that is not in the project, without a status", %{conn: conn} do
+    Fake.start()
+    start_supervised!({Runner, forward_to: self()})
+    run = run_fixture(project_fixture(), "shop-1", %{status: :running})
+    {:ok, _} = Runner.start_run(run.id, "/work", "Work [fake:hang]", %{})
+    test = self()
+
+    Req.Test.stub(Conductor.GitHub, fn conn ->
+      case {conn.method, conn.request_path} do
+        {"POST", "/graphql"} ->
+          {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+          data =
+            if JSON.decode!(body)["query"] =~ "query Meta",
+              do: %{"repositoryOwner" => %{"projectV2" => github_project()}},
+              else: %{"repository" => %{"issue" => %{"projectItems" => %{"nodes" => []}}}}
+
+          Req.Test.json(conn, %{"data" => data})
+
+        {"PATCH", "/repos/acme/shop/issues/5"} ->
+          send(test, :closed)
+          Req.Test.json(conn, %{})
+      end
+    end)
+
+    call = %{
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: %{
+        name: "set_issue_status",
+        arguments: %{number: 5, status: "Done"},
+        _meta: %{"ai.opencode/sessionID" => Fake.head(run.id)}
+      }
+    }
+
+    assert %{"result" => %{"content" => [%{"text" => text}]} = result} =
+             json_response(rpc(conn, call), 200)
+
+    refute result["isError"]
+    assert text == "#5 is not in the project, so it has no status; #5 closed"
+    assert_received :closed
   end
 end

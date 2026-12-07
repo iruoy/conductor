@@ -110,11 +110,14 @@ defmodule ConductorWeb.OpenCodeMCP do
   defp method(method, _params), do: {:error, -32601, "Method not found: #{method}"}
 
   defp set_issue_status(project, number, status) do
-    with {:ok, change} <- GitHub.transition(project, number, status) do
+    # A sub-issue outside the project has no status, but is still closed when done.
+    with {:ok, change} <- GitHub.transition(project, number, status, missing: :skip) do
       moved =
-        if change == :unchanged,
-          do: "##{number} is already #{status}",
-          else: "##{number} moved to #{status}"
+        case change do
+          :unchanged -> "##{number} is already #{status}"
+          :not_in_project -> "##{number} is not in the project, so it has no status"
+          :transitioned -> "##{number} moved to #{status}"
+        end
 
       if String.downcase(status) == String.downcase(project.done_status || "") do
         with :ok <- GitHub.close_issue(project.repo, number),
