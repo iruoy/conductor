@@ -218,28 +218,25 @@ defmodule Conductor.GitHub do
   An issue that is not in the project is an error, or `{:ok, :not_in_project}` with `missing: :skip`.
   """
   def transition(project, number, status, opts \\ []) do
+    # The status is checked first, also for an issue that turns out not to be in the project.
     with {:ok, meta} <- meta(project),
+         %{} = option <-
+           Enum.find(meta.statuses, &same?(&1["name"], status)) ||
+             {:error, "#{project_name(project)} has no status #{status}"},
          {:ok, data} <- graphql(@item_query, repo_variables(project.repo, number)),
          %{} = issue <- get_in(data, ["repository", "issue"]) || not_found(project, number),
          %{} = item <- project_item(meta, issue) || missing(number, opts) do
-      option = Enum.find(meta.statuses, &same?(&1["name"], status))
+      if same?(get_in(item, ["status", "name"]), status) do
+        {:ok, :unchanged}
+      else
+        variables = %{
+          project: meta.id,
+          item: item["id"],
+          field: meta.status_field,
+          option: option["id"]
+        }
 
-      cond do
-        same?(get_in(item, ["status", "name"]), status) ->
-          {:ok, :unchanged}
-
-        option == nil ->
-          {:error, "#{project_name(project)} has no status #{status}"}
-
-        true ->
-          variables = %{
-            project: meta.id,
-            item: item["id"],
-            field: meta.status_field,
-            option: option["id"]
-          }
-
-          with {:ok, _} <- graphql(@set_status_mutation, variables), do: {:ok, :transitioned}
+        with {:ok, _} <- graphql(@set_status_mutation, variables), do: {:ok, :transitioned}
       end
     end
   end

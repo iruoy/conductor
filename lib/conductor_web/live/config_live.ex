@@ -14,6 +14,7 @@ defmodule ConductorWeb.ConfigLive do
      |> assign(page_title: "Config", models: [], decision_models: [], models_error: nil)
      |> assign_settings(settings)
      |> assign(integrations: [], integrations_error: nil, connect_form: nil, attempt: nil)
+     |> assign(sign_in_timer: nil)
      |> assign(repo_form: nil, github_repos: nil, github_repos_error: nil)
      |> assign(project_form: nil, github_projects: nil, github_projects_error: nil)
      |> load_lists()
@@ -559,9 +560,12 @@ defmodule ConductorWeb.ConfigLive do
     end
   end
 
+  # A code sent again after the sign-in ended, by a second click or one that crossed the last poll.
+  def handle_event("complete_sign_in", _params, socket), do: {:noreply, socket}
+
   def handle_event("cancel_sign_in", _params, %{assigns: %{attempt: attempt}} = socket) do
     if attempt, do: Integrations.cancel_oauth(attempt.integration, attempt.data["attemptID"])
-    {:noreply, assign(socket, attempt: nil)}
+    {:noreply, socket |> stop_polling() |> assign(attempt: nil)}
   end
 
   def handle_event("remove_connection", %{"id" => id}, socket) do
@@ -669,15 +673,19 @@ defmodule ConductorWeb.ConfigLive do
     end
   end
 
-  # A sign-in in the browser is asked after every two seconds until it is finished, failed or cancelled.
+  # A sign-in in the browser is asked after every two seconds until it is finished, failed or cancelled. Each poll
+  # replaces the one that was due, so a poll asked for in between (a code was sent) starts no second loop.
   @impl true
-  def handle_info(:poll_sign_in, %{assigns: %{attempt: nil}} = socket), do: {:noreply, socket}
+  def handle_info(:poll_sign_in, %{assigns: %{attempt: nil}} = socket),
+    do: {:noreply, stop_polling(socket)}
 
   def handle_info(:poll_sign_in, %{assigns: %{attempt: attempt}} = socket) do
+    socket = stop_polling(socket)
+
     case Integrations.oauth_status(attempt.integration, attempt.data["attemptID"]) do
       :pending ->
-        Process.send_after(self(), :poll_sign_in, 2_000)
-        {:noreply, socket}
+        {:noreply,
+         assign(socket, sign_in_timer: Process.send_after(self(), :poll_sign_in, 2_000))}
 
       :complete ->
         {:noreply, connected(socket, attempt.name)}
@@ -691,6 +699,13 @@ defmodule ConductorWeb.ConfigLive do
   end
 
   ## Helpers
+
+  defp stop_polling(%{assigns: %{sign_in_timer: nil}} = socket), do: socket
+
+  defp stop_polling(socket) do
+    Process.cancel_timer(socket.assigns.sign_in_timer)
+    assign(socket, sign_in_timer: nil)
+  end
 
   # A provider just connected: its models are offered right away.
   defp connected(socket, name) do
@@ -875,11 +890,12 @@ defmodule ConductorWeb.ConfigLive do
 
   defp load_models(socket) do
     if connected?(socket) do
-      with {:ok, models} <- Runner.models(),
-           {:ok, decision_models} <- Runner.decision_models() do
-        assign(socket, models: models, decision_models: decision_models, models_error: nil)
-      else
-        {:error, reason} -> assign(socket, models_error: inspect(reason))
+      case Runner.models_by_type() do
+        {:ok, %{"chat" => models, "decision" => decision_models}} ->
+          assign(socket, models: models, decision_models: decision_models, models_error: nil)
+
+        {:error, reason} ->
+          assign(socket, models_error: inspect(reason))
       end
     else
       socket

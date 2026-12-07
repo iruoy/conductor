@@ -27,8 +27,8 @@ if config_env() != :test do
     url: System.get_env("CONDUCTOR_OPENCODE_URL", opencode[:url]),
     password: System.get_env("CONDUCTOR_OPENCODE_PASSWORD") || secret.(),
     mcp_token: secret.(),
-    data_dir:
-      System.get_env("CONDUCTOR_DATA", Path.dirname(opencode[:data_dir])) |> Path.join("opencode")
+    # Resolved here, not in config.exs: a release would otherwise keep the path on the machine that built it.
+    data_dir: System.get_env("CONDUCTOR_DATA", "data") |> Path.expand() |> Path.join("opencode")
 end
 
 if config_env() == :prod do

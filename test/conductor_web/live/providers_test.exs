@@ -138,6 +138,10 @@ defmodule ConductorWeb.ProvidersTest do
     _ = render(view)
     assert has_element?(view, "[id^='connection-openai-']")
 
+    # A second click that comes after the sign-in ended changes nothing.
+    render_submit(view, "complete_sign_in", %{"sign_in" => %{"code" => "good"}})
+    assert has_element?(view, "[id^='connection-openai-']")
+
     # A second sign-in that fails: the form is back to try again. Then one cancelled.
     connect_form(view, %{"integration" => "openai"})
     view |> form("#connect-form", connect: %{method: "1"}) |> render_submit()

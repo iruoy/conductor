@@ -158,6 +158,61 @@ defmodule ConductorWeb.OpenCodeMCPTest do
       })
 
     {:ok, _} = Runner.start_run(run.id, "/work", "Work [fake:hang]", %{})
+    stub_outside_project()
+
+    assert %{"result" => %{"content" => [%{"text" => text}]} = result} =
+             json_response(rpc(conn, status_call(run, 5, "Done")), 200)
+
+    refute result["isError"]
+    assert text == "#5 is not in the project, so it has no status; #5 closed"
+    assert_received {:closed, 5}
+  end
+
+  test "leaves the run's own issue open when it is moved to done", %{conn: conn} do
+    Fake.start()
+    start_supervised!({Runner, forward_to: self()})
+
+    run =
+      run_fixture(project_fixture(), "shop-1", %{
+        status: :running,
+        issue_snapshot: snapshot("shop-1", "Fix the thing", %{"subtasks" => [snapshot("shop-5")]})
+      })
+
+    {:ok, _} = Runner.start_run(run.id, "/work", "Work [fake:hang]", %{})
+    stub_outside_project()
+
+    assert %{"result" => %{"content" => [%{"text" => text}]} = result} =
+             json_response(rpc(conn, status_call(run, 1, "Done")), 200)
+
+    refute result["isError"]
+    assert text == "#1 is not in the project, so it has no status"
+    refute_received {:closed, _}
+  end
+
+  test "refuses a status the project does not have, also for a sub-issue outside it", %{
+    conn: conn
+  } do
+    Fake.start()
+    start_supervised!({Runner, forward_to: self()})
+
+    run =
+      run_fixture(project_fixture(), "shop-1", %{
+        status: :running,
+        issue_snapshot: snapshot("shop-1", "Fix the thing", %{"subtasks" => [snapshot("shop-5")]})
+      })
+
+    {:ok, _} = Runner.start_run(run.id, "/work", "Work [fake:hang]", %{})
+    stub_outside_project()
+
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}} =
+             json_response(rpc(conn, status_call(run, 5, "Finished")), 200)
+
+    assert text =~ "has no status Finished"
+    refute_received {:closed, _}
+  end
+
+  # GitHub with the project, but no issue in it; a closed issue is reported to the test.
+  defp stub_outside_project do
     test = self()
 
     Req.Test.stub(Conductor.GitHub, fn conn ->
@@ -172,28 +227,23 @@ defmodule ConductorWeb.OpenCodeMCPTest do
 
           Req.Test.json(conn, %{"data" => data})
 
-        {"PATCH", "/repos/acme/shop/issues/5"} ->
-          send(test, :closed)
+        {"PATCH", "/repos/acme/shop/issues/" <> number} ->
+          send(test, {:closed, String.to_integer(number)})
           Req.Test.json(conn, %{})
       end
     end)
+  end
 
-    call = %{
+  defp status_call(run, number, status) do
+    %{
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
       params: %{
         name: "set_issue_status",
-        arguments: %{number: 5, status: "Done"},
+        arguments: %{number: number, status: status},
         _meta: %{"ai.opencode/sessionID" => Fake.head(run.id)}
       }
     }
-
-    assert %{"result" => %{"content" => [%{"text" => text}]} = result} =
-             json_response(rpc(conn, call), 200)
-
-    refute result["isError"]
-    assert text == "#5 is not in the project, so it has no status; #5 closed"
-    assert_received :closed
   end
 end

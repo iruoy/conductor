@@ -1171,7 +1171,7 @@ defmodule ConductorWeb.RunComponents do
         title="Model response time (not tool execution time)"
         class="px-1 py-1 text-[11px] tabular-nums text-fg-tertiary"
       >
-        {if @model, do: @model["id"], else: "Model"}<span :if={@model && @model["variant"]}> ({@model[
+        {if(@model, do: @model["id"], else: "Model")}<span :if={@model && @model["variant"]}> ({@model[
           "variant"
         ]})</span>
         · {execution_duration(@ms)}

@@ -97,7 +97,7 @@ defmodule ConductorWeb.OpenCodeMCP do
            {:ok, number} <- integer(args["number"]),
            :ok <- in_run(run, number),
            {:ok, status} <- status(args["status"]) do
-        set_issue_status(run.project, number, status)
+        set_issue_status(run, number, status)
       end
 
     case result do
@@ -112,7 +112,9 @@ defmodule ConductorWeb.OpenCodeMCP do
   defp method("tools/call", %{"name" => name}), do: {:error, -32602, "Unknown tool #{name}"}
   defp method(method, _params), do: {:error, -32601, "Method not found: #{method}"}
 
-  defp set_issue_status(project, number, status) do
+  defp set_issue_status(run, number, status) do
+    project = run.project
+
     # A sub-issue outside the project has no status, but is still closed when done.
     with {:ok, change} <- GitHub.transition(project, number, status, missing: :skip) do
       moved =
@@ -122,7 +124,10 @@ defmodule ConductorWeb.OpenCodeMCP do
           :transitioned -> "##{number} moved to #{status}"
         end
 
-      if String.downcase(status) == String.downcase(project.done_status || "") do
+      # The run's own issue is closed by its pull request, once that is merged.
+      subtask? = number != (run.issue_snapshot || %{})["number"]
+
+      if subtask? and String.downcase(status) == String.downcase(project.done_status || "") do
         with :ok <- GitHub.close_issue(project.repo, number),
              do: {:ok, moved <> "; ##{number} closed"}
       else

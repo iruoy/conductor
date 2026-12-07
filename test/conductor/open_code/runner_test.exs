@@ -133,6 +133,24 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
   end
 
+  test "decides later when the server still lists a head whose execution ended", %{
+    run: run,
+    head: head
+  } do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+
+    # The end event comes before the server drops the head from its active sessions.
+    Fake.append(head, [Fake.assistant("All done.\n\nDONE"), Fake.idle()])
+    Fake.emit(head, "session.execution.succeeded", %{"sessionID" => head})
+    sync()
+    refute_received {:run_settled, _, _}
+
+    Fake.update(&%{&1 | active: MapSet.delete(&1.active, head)})
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
+  end
+
   test "decides again later when the head's messages cannot be read", %{run: run, head: head} do
     start_runner()
     run_id = run.id
@@ -734,6 +752,19 @@ defmodule Conductor.OpenCode.RunnerTest do
 
     assert {:ok, [%{"id" => "faux-1"}, %{"id" => "faux-2"}]} = Runner.models()
     assert {:ok, [%{"id" => "decider-1"}]} = Runner.decision_models()
+  end
+
+  test "lists the chat and the decision models with one request" do
+    start_runner()
+
+    assert {:ok,
+            %{
+              "chat" => [%{"id" => "faux-1"}, %{"id" => "faux-2"}],
+              "decision" => [%{"id" => "decider-1"}]
+            }} =
+             Runner.models_by_type()
+
+    assert [_] = Fake.requests("GET", "/api/model")
   end
 
   test "finds the run of a session" do

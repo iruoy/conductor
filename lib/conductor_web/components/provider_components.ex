@@ -181,7 +181,12 @@ defmodule ConductorWeb.ProviderComponents do
         <% end %>
 
         <div class="flex justify-end gap-2">
-          <button type="button" phx-click="cancel_connection" class="btn btn-sm h-7 min-h-0">
+          <button
+            type="button"
+            id="cancel-connection"
+            phx-click="cancel_connection"
+            class="btn btn-sm h-7 min-h-0"
+          >
             Cancel
           </button>
           <button
@@ -190,7 +195,7 @@ defmodule ConductorWeb.ProviderComponents do
             class="btn btn-sm btn-primary h-7 min-h-0"
             phx-disable-with="Connecting…"
           >
-            {if @choice.method["type"] == "oauth", do: "Sign in", else: "Connect"}
+            {if(@choice.method["type"] == "oauth", do: "Sign in", else: "Connect")}
           </button>
         </div>
       </.form>
@@ -242,7 +247,11 @@ defmodule ConductorWeb.ProviderComponents do
             }
           />
         </div>
-        <button class="btn btn-sm btn-primary mb-1 h-7 min-h-0" phx-disable-with="Checking…">
+        <button
+          id="oauth-code-submit"
+          class="btn btn-sm btn-primary mb-1 h-7 min-h-0"
+          phx-disable-with="Checking…"
+        >
           Finish
         </button>
       </.form>

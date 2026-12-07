@@ -79,21 +79,28 @@ defmodule Conductor.OpenCode.Runner do
   The chat models opencode can use, as `%{"providerID", "id", "name", "variants" => [variant id]}`, by provider
   and name. Variants are a model's reasoning settings (`low`, `high`, ...), chosen per role in the settings.
   """
-  def models, do: models("chat")
+  def models, do: with({:ok, by_type} <- catalog(["chat"]), do: {:ok, by_type["chat"]})
 
   @doc """
   The decision models opencode can use, for size suggestions, in the same shape (decision models have no variants).
   opencode lists them only when asked for them by type.
   """
-  def decision_models, do: models("decision")
+  def decision_models,
+    do: with({:ok, by_type} <- catalog(["chat", "decision"]), do: {:ok, by_type["decision"]})
+
+  @doc """
+  The chat and the decision models at once, as `%{"chat" => models, "decision" => models}`: one wait for opencode
+  and one request, for a caller that shows both.
+  """
+  def models_by_type, do: catalog(["chat", "decision"])
 
   # opencode loads its model catalog in the background after it starts, and providers that come from plugins (Claude
   # Agent's) only once its plugins have loaded (anomalyco/opencode#67008), which it shows by listing them: until it
   # does, or for 5 seconds, the models are not read yet. An empty list is retried for a few seconds too. Decision
   # models are asked for together with the chat models: on their own, opencode can answer none right after it starts.
-  defp models(type) do
+  defp catalog(types) do
     await_plugins(25)
-    models(type, 15)
+    catalog(types, 15)
   end
 
   defp await_plugins(tries) do
@@ -107,31 +114,34 @@ defmodule Conductor.OpenCode.Runner do
     end
   end
 
-  defp models(type, tries) do
-    case Client.models(Server.data_dir(), Enum.uniq(["chat", type])) do
+  defp catalog(types, tries) do
+    case Client.models(Server.data_dir(), types) do
       {:ok, []} when tries > 1 ->
         Process.sleep(200)
-        models(type, tries - 1)
+        catalog(types, tries - 1)
 
       {:ok, models} ->
-        {:ok,
-         models
-         |> Enum.filter(&((&1["type"] || "chat") == type and &1["enabled"] != false))
-         |> Enum.map(fn model ->
-           %{
-             # A model reference names the catalog entry (`id`); `modelID` is what the provider's API calls it,
-             # which entries such as a model's fast tier share.
-             "providerID" => model["providerID"],
-             "id" => model["id"],
-             "name" => model["name"] || model["id"],
-             "variants" => Enum.map(model["variants"] || [], & &1["id"])
-           }
-         end)
-         |> Enum.sort_by(&{&1["providerID"], &1["name"]})}
+        {:ok, Map.new(types, &{&1, of_type(models, &1)})}
 
       error ->
         error
     end
+  end
+
+  defp of_type(models, type) do
+    models
+    |> Enum.filter(&((&1["type"] || "chat") == type and &1["enabled"] != false))
+    |> Enum.map(fn model ->
+      %{
+        # A model reference names the catalog entry (`id`); `modelID` is what the provider's API calls it, which
+        # entries such as a model's fast tier share.
+        "providerID" => model["providerID"],
+        "id" => model["id"],
+        "name" => model["name"] || model["id"],
+        "variants" => Enum.map(model["variants"] || [], & &1["id"])
+      }
+    end)
+    |> Enum.sort_by(&{&1["providerID"], &1["name"]})
   end
 
   @doc "The run a session (head or subagent) belongs to, or `nil`."
@@ -732,12 +742,23 @@ defmodule Conductor.OpenCode.Runner do
 
   # Decides only when no session of the run is active. When the server cannot say, it asks again later: a subagent
   # may still be working, and deciding now could settle the run or turn an interim answer into a question.
+  # A session still listed after its execution ended is one the server has not caught up on: no later end event
+  # would ask again, so it asks again itself. One still working asks again when it ends.
   defp decide_when_idle(state, run_id, run) do
     case Client.active_sessions() do
       {:ok, active} when is_map(active) ->
-        if Enum.any?(run.sessions, &Map.has_key?(active, &1)),
-          do: state,
-          else: decide(state, run_id)
+        listed = Enum.filter(run.sessions, &Map.has_key?(active, &1))
+
+        cond do
+          listed == [] ->
+            decide(state, run_id)
+
+          Enum.all?(listed, &match?(%{live: %{"busy" => false}}, state.sessions[&1])) ->
+            schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
+
+          true ->
+            state
+        end
 
       other ->
         Logger.warning(
