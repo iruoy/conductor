@@ -1,0 +1,266 @@
+defmodule Conductor.OpenCode.RunnerTest do
+  use Conductor.DataCase, async: false
+  import Conductor.Fixtures
+  alias Conductor.FakeOpenCode, as: Fake
+  alias Conductor.OpenCode.Runner
+  alias Conductor.Runs
+
+  @cwd "/work/shop-issues/1"
+  @models %{"head" => %{"providerID" => "faux", "id" => "faux-1", "variant" => "low"}}
+
+  setup do
+    Fake.start()
+    run = run_fixture(project_fixture(), "SHOP-1", %{status: :running})
+    Runs.subscribe(run.id)
+    %{run: run, head: Fake.head(run.id)}
+  end
+
+  defp start_runner, do: start_supervised!({Runner, forward_to: self()}, id: Runner)
+
+  # Lets the runner handle what it was sent before the test looks.
+  defp sync, do: _ = Runner.runs()
+
+  test "starts a run as its own session, once", %{run: run, head: head} do
+    start_runner()
+    assert {:ok, :running} = Runner.start_run(run.id, @cwd, "Implement #1 [fake:hang]", @models)
+    assert {:ok, :running} = Runner.start_run(run.id, @cwd, "Implement #1 [fake:hang]", @models)
+
+    assert [session] = Fake.requests("POST", "/api/session")
+    assert session["id"] == head
+    assert session["agent"] == "conductor"
+    assert session["model"] == @models["head"]
+    assert session["location"] == %{"directory" => @cwd}
+
+    assert [%{"text" => "Implement #1 [fake:hang]"}] =
+             Fake.requests("POST", "/api/session/#{head}/prompt")
+
+    sync()
+    assert %{status: :running} = Runner.runs()[run.id]
+    assert [%{entry: "msg_start" <> _, kind: "user", role: "head"}] = Runs.list_events(run.id)
+  end
+
+  test "settles a run on its verdict", %{run: run, head: head} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1", @models)
+
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed", error: nil, summary: summary}}
+    assert summary =~ "DONE"
+    assert_receive {:agent_event, %{conversation: ^head, role: "head"}}
+
+    sync()
+    assert ~w(user assistant idle) == Enum.map(Runs.list_events(run_id), & &1.kind)
+    assert %{status: :settled, settled: %{outcome: "completed"}} = Runner.runs()[run_id]
+
+    {:ok, _} = Runner.start_run(run_id, @cwd, "again", @models)
+    assert [_] = Fake.requests("POST", "/api/session/#{head}/prompt")
+  end
+
+  test "reads only new messages, and reads a message being written again until it completes", %{
+    run: run,
+    head: head
+  } do
+    start_runner()
+    {:ok, _} = Runner.start_run(run.id, @cwd, "Implement #1 [fake:hang]", @models)
+    sync()
+
+    writing =
+      Fake.assistant("Half", %{
+        "id" => "msg_writing",
+        "time" => %{"created" => 1},
+        "content" => []
+      })
+
+    Fake.append(head, [writing])
+    sync()
+
+    # The first read starts at the beginning; the next one goes on after the last message read.
+    path = "/api/session/#{head}/message"
+    assert [%{"order" => "asc"} = first, %{"cursor" => cursor} | _] = Fake.requests("GET", path)
+    refute Map.has_key?(first, "cursor")
+    assert %{"id" => "msg_start" <> _} = cursor |> Base.url_decode64!() |> JSON.decode!()
+
+    done =
+      %{writing | "time" => %{"created" => 1, "completed" => 2}}
+      |> Map.put("content", [%{"type" => "text", "text" => "Whole"}])
+
+    Fake.put_message(head, done)
+    sync()
+    assert [_ | _] = Fake.requests("GET", "#{path}/msg_writing")
+
+    assert %{payload: %{"content" => [%{"text" => "Whole"}]}} =
+             Enum.find(Runs.list_events(run.id), &(&1.entry == "msg_writing"))
+
+    # Completed, it is not read by id again.
+    reads = length(Fake.requests("GET", "#{path}/msg_writing"))
+    Fake.append(head, [Fake.assistant("More")])
+    sync()
+    assert length(Fake.requests("GET", "#{path}/msg_writing")) == reads
+    assert length(Runs.list_events(run.id)) == 3
+  end
+
+  test "fails a run when its execution fails, or the agent says so", %{run: run} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    Fake.settle(run_id, "failed", "The provider is down")
+    assert_receive {:run_settled, ^run_id, %{outcome: "failed", error: "The provider is down"}}
+
+    other = run_fixture(Runs.get_run!(run_id).project, "SHOP-2", %{status: :running})
+    other_id = other.id
+    {:ok, _} = Runner.start_run(other_id, @cwd, "Implement #2 [fake:fail]", @models)
+    assert_receive {:run_settled, ^other_id, %{outcome: "failed", error: "could not do it"}}
+  end
+
+  test "waits for background subagents before deciding", %{run: run, head: head} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+
+    Fake.put_messages("ses_child", [Fake.user("msg_sub", "Implement #2")])
+    Fake.add_subagent(run_id, "ses_child", "Subtask #2")
+    Fake.update(&%{&1 | active: MapSet.new(["ses_child"])})
+    Fake.append(head, [Fake.assistant("Started the subagent."), Fake.idle()])
+    Fake.emit(head, "session.execution.succeeded", %{"sessionID" => head})
+    sync()
+    refute_received {:run_settled, _, _}
+    assert ["sub:Subtask #2"] = for({"ses_child", role} <- Runs.conversations(run_id), do: role)
+
+    Fake.update(&%{&1 | active: MapSet.new()})
+    Fake.append(head, [Fake.assistant("Subtask done.\n\nDONE"), Fake.idle()])
+    Fake.emit(head, "session.execution.succeeded", %{"sessionID" => head})
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
+  end
+
+  test "opens a question for the agent's form and replies to it", %{run: run, head: head} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:ask]", @models)
+    sync()
+
+    assert [
+             %{
+               qid: "frm_" <> _ = qid,
+               form: %{"fields" => [_]},
+               text: "Which database should I use?"
+             }
+           ] =
+             Runs.list_questions(run_id)
+
+    assert %{status: :waiting_for_input} = Runner.runs()[run_id]
+    assert {:error, :form_reply_expected} = Runner.answer(run_id, qid, "Postgres")
+    assert :ok = Runner.answer(run_id, qid, %{"q0" => "Postgres"})
+
+    assert [%{"answer" => %{"q0" => "Postgres"}}] =
+             Fake.requests("POST", "/api/session/#{head}/form/#{qid}/reply")
+
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
+  end
+
+  test "asks a human when the agent ends without a verdict, and prompts the answer", %{
+    run: run,
+    head: head
+  } do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+
+    Fake.append(head, [Fake.assistant("Shall I also fix the docs?"), Fake.idle()])
+    Fake.update(&%{&1 | active: MapSet.new()})
+    Fake.emit(head, "session.execution.succeeded", %{"sessionID" => head})
+    sync()
+
+    assert [%{qid: "end:msg_a" <> _ = qid, form: nil, text: text}] = Runs.list_questions(run_id)
+    assert text =~ "Shall I also fix the docs?"
+    assert :ok = Runner.answer(run_id, qid, "Yes")
+    assert [_, %{"text" => answer}] = Fake.requests("POST", "/api/session/#{head}/prompt")
+    assert answer =~ "Answer: Yes"
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
+  end
+
+  test "steers a message into the working head", %{run: run, head: head} do
+    start_runner()
+    {:ok, _} = Runner.start_run(run.id, @cwd, "Implement #1 [fake:hang]", @models)
+    assert {:ok, "msg_cdr" <> _ = id} = Runner.message(run.id, "Also update the README")
+
+    assert [_, %{"id" => ^id, "delivery" => "steer"}] =
+             Fake.requests("POST", "/api/session/#{head}/prompt")
+
+    assert_receive {:agent_event, %{event: %{"live" => %{"inbox" => [%{"id" => ^id}]}}}}, 1_000
+  end
+
+  test "resumes a settled run with new instructions", %{run: run, head: head} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1", @models)
+    assert_receive {:run_settled, ^run_id, _}
+
+    assert {:error, "The agent had finished" <> _} = Runner.resume(run_id, "")
+    assert {:ok, _} = Runner.resume(run_id, "Rename the function")
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
+
+    assert [_, %{"text" => "Rename the function"}] =
+             Fake.requests("POST", "/api/session/#{head}/prompt")
+  end
+
+  test "after a restart, resumes interrupted sessions and drops forms that went away", %{
+    run: run,
+    head: head
+  } do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:ask]", @models)
+    sync()
+    assert [%{qid: qid}] = Runs.list_questions(run_id)
+    stop_supervised!(Runner)
+
+    # The server restarted: the form is gone and the session idles without an end marker.
+    Fake.put_forms(head, [])
+    Fake.update(&%{&1 | active: MapSet.new()})
+
+    start_runner()
+    sync()
+
+    assert [%{"resume" => true, "text" => ""}] =
+             Fake.requests("POST", "/api/session/#{head}/prompt") |> Enum.filter(& &1["resume"])
+
+    assert %{questions: []} = Runner.runs()[run_id]
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
+    refute Enum.any?(Runner.runs()[run_id].questions, &(&1.qid == qid))
+  end
+
+  test "aborts every session of the run", %{run: run, head: head} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    Fake.add_subagent(run_id, "ses_child", "Subtask")
+    sync()
+
+    assert :ok = Runner.abort(run_id)
+    assert_receive {:run_settled, ^run_id, %{outcome: "failed", error: "aborted"}}
+    assert [_] = Fake.requests("POST", "/api/session/#{head}/interrupt")
+    assert [_] = Fake.requests("POST", "/api/session/ses_child/interrupt")
+  end
+
+  test "lists chat models with their variants" do
+    start_runner()
+
+    assert {:ok,
+            [
+              %{"providerID" => "faux", "id" => "faux-1", "variants" => ["low", "high"]},
+              %{"id" => "faux-2"}
+            ]} =
+             Runner.models()
+  end
+
+  test "finds the run of a session" do
+    start_runner()
+    assert Runner.run_of_session("ses_unknown") == nil
+    assert Runner.run_of_session(nil) == nil
+  end
+
+  test "splits a server-sent event stream" do
+    assert {[%{"a" => 1}, %{"b" => 2}], "data: {\"c\""} =
+             Runner.split_events("data: {\"a\":1}\n\nevent: x\ndata: {\"b\":2}\n\ndata: {\"c\"")
+  end
+end

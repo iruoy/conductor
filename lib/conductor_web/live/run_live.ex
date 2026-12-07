@@ -3,8 +3,6 @@ defmodule ConductorWeb.RunLive do
   alias Conductor.{Coordinator, Runs}
   alias Conductor.Runs.Run
 
-  @tool_output_max 4000
-
   @impl true
   def mount(%{"id" => id}, _session, socket) do
     run = Runs.get_run!(id)
@@ -21,7 +19,7 @@ defmodule ConductorWeb.RunLive do
        continuable?: Runs.continuable?(run)
      )
      |> assign(attempts: Runs.other_attempts(run), history: Runs.status_history(id))
-     |> assign(inbox: [], sent: %{}, lives: %{}, models: Runs.conversation_models(id))
+     |> assign(inbox: [], lives: %{}, models: Runs.conversation_models(id))
      |> assign(
        ends: Runs.conversation_ends(id),
        compaction_failures: Runs.compaction_failures(id)
@@ -109,36 +107,31 @@ defmodule ConductorWeb.RunLive do
               at={failed_at(@history, @run)}
             />
 
+            <%!-- What the agent is writing now, for an answer that has not come with its text yet. --%>
             <div
-              :if={@live_thinking != "" or @live_text != "" or @live_tools != []}
+              :if={@live_reasoning != "" or @live_text != "" or @live_outputs != []}
               id="live"
               class="space-y-3"
             >
               <.reasoning
-                :if={@live_thinking != ""}
+                :if={@live_reasoning != ""}
                 id="live-thinking"
-                text={@live_thinking}
-                streaming={@live_text == "" and @live_tools == []}
+                text={@live_reasoning}
+                streaming={@live_text == ""}
               />
               <.chat_message :if={@live_text != ""} from="agent" text={@live_text} />
               <.tool
-                :for={tool <- @live_tools}
-                :if={tool.output != ""}
-                id={"live-tool-#{tool.id}"}
-                name={tool.name}
-                args={tool.args}
-                output={tool.output}
+                :for={{id, output} <- @live_outputs}
+                id={"live-tool-#{id}"}
+                name="shell"
+                output={output}
                 streaming
               />
             </div>
 
-            <%!-- The agent is at work, with nothing to show for it yet; a group of steps it is adding to says so itself. --%>
+            <%!-- The agent is at work, with nothing to show for it yet; a running tool says so itself. --%>
             <div
-              :if={
-                @busy and @tail == nil and @run.status == :running and @live_thinking == "" and
-                  @live_text == "" and
-                  @live_tools == []
-              }
+              :if={@indicator?}
               id="indicator"
               class="text-base-content/40"
             >
@@ -172,44 +165,48 @@ defmodule ConductorWeb.RunLive do
         >
           <%= case @open_questions do %>
             <% [q | more] -> %>
-              <.chat_prompt
-                id={"answer-#{q.qid}"}
-                phx-submit="answer"
-                placeholder="Your answer"
-                submit="Answer"
-                accent
-              >
-                <:header>
-                  <div id={"question-#{q.qid}"} class="flex items-start gap-1.5">
-                    <.icon
-                      name="hero-chat-bubble-left-ellipsis-micro"
-                      class="mt-px size-4 shrink-0 text-warning"
+              <%!-- A question of one free-text field is answered as a message; a form shows each of its fields. --%>
+              <%= if question_mode(q) == :form do %>
+                <.form
+                  for={@answer_form}
+                  id={"answer-#{dom_key(q.qid)}"}
+                  phx-submit="answer"
+                  class="flex w-full flex-col gap-2"
+                >
+                  <.question_header q={q} more={more} />
+                  <input type="hidden" name="qid" value={q.qid} />
+                  <div class="flex max-h-[45dvh] flex-col gap-3 overflow-y-auto pe-1">
+                    <.question_field
+                      :for={field <- q.form["fields"] || []}
+                      field={field}
+                      form={@answer_form}
+                      id={"answer-#{dom_key(q.qid)}-#{dom_key(field["key"])}"}
                     />
-                    <div class="min-w-0">
-                      <div class="text-[11px] font-medium text-chip-warning-fg">
-                        The agent asks
-                        <span class="font-normal text-fg-secondary">
-                          · {local_time(q.inserted_at)}
-                        </span>
-                        <span
-                          :if={more != []}
-                          id="questions-more"
-                          class="font-normal text-fg-secondary"
-                        >
-                          · {length(more)} more after this
-                        </span>
-                      </div>
-                      <%!-- pre-wrap keeps the question's line breaks, so no whitespace around the text --%>
-                      <label
-                        for={"answer-#{q.qid}-text"}
-                        class="block max-h-40 overflow-y-auto whitespace-pre-wrap"
-                        phx-no-format
-                      >{q.text}</label>
-                    </div>
                   </div>
-                </:header>
-                <input type="hidden" name="qid" value={q.qid} />
-              </.chat_prompt>
+                  <div class="flex justify-end">
+                    <button
+                      type="submit"
+                      id={"answer-#{dom_key(q.qid)}-submit"}
+                      class="btn btn-primary btn-sm h-7 min-h-0 px-3 text-xs font-medium transition-transform active:scale-[0.98]"
+                    >
+                      Answer
+                    </button>
+                  </div>
+                </.form>
+              <% else %>
+                <.chat_prompt
+                  id={"answer-#{dom_key(q.qid)}"}
+                  phx-submit="answer"
+                  placeholder="Your answer"
+                  submit="Answer"
+                  accent
+                >
+                  <:header>
+                    <.question_header q={q} more={more} label_for={"answer-#{dom_key(q.qid)}-text"} />
+                  </:header>
+                  <input type="hidden" name="qid" value={q.qid} />
+                </.chat_prompt>
+              <% end %>
             <% [] -> %>
               <%!-- A failed run goes on in the same conversation; Retry starts a new attempt instead. --%>
               <.chat_prompt
@@ -241,12 +238,14 @@ defmodule ConductorWeb.RunLive do
                 <:header :if={@inbox != []}>
                   <ul id="inbox" class="space-y-1">
                     <li
-                      :for={%{"id" => id} <- @inbox}
+                      :for={%{"id" => id} = item <- @inbox}
                       id={"inbox-#{id}"}
                       class="flex items-center gap-2 text-fg-secondary"
                     >
                       <.icon name="hero-clock-micro" class="size-4 shrink-0" />
-                      <span class="min-w-0 truncate">{@sent[id] || "A message"}</span>
+                      <span class="min-w-0 truncate">
+                        {get_in(item, ["payload", "text"]) || "A message"}
+                      </span>
                       <span class="shrink-0 text-xs">· waits for the agent</span>
                     </li>
                   </ul>
@@ -396,8 +395,8 @@ defmodule ConductorWeb.RunLive do
         </dt>
         <dd id="run-model" class="min-w-0">
           <span :if={@model} id="run-model-id" class="break-all font-mono">{model_id(@model)}</span>
-          <span :if={@model && @model["reasoning"]} id="run-model-reasoning" class="text-fg-secondary">
-            · {@model["reasoning"]}
+          <span :if={@model && @model["variant"]} id="run-model-variant" class="text-fg-secondary">
+            · {@model["variant"]}
           </span>
           <span :if={!@model} class="text-fg-secondary">
             <%!-- The head's model is chosen when the run is provisioned; a subagent's shows once it answers. --%>
@@ -493,6 +492,9 @@ defmodule ConductorWeb.RunLive do
               else: "Not configured"}
           </p>
           <p class="break-words text-fg-secondary">{row.audit["reason"]}</p>
+          <p :if={is_number(row.audit["confidence"])} data-confidence class="text-fg-secondary">
+            Confidence {round(row.audit["confidence"] * 100)}%
+          </p>
           <p class="break-all text-fg-secondary">
             {row.audit["provider"] || "—"}/{row.audit["model"] || "—"} · {row.audit["latency_ms"]} ms
           </p>
@@ -589,18 +591,160 @@ defmodule ConductorWeb.RunLive do
   defp status_text(:picked_up), do: "text-fg-secondary"
   defp status_text(_status), do: "text-chip-info-fg"
 
-  @impl true
-  def handle_event("select", %{"conversation" => conversation}, socket) do
-    {:noreply, select(socket, String.to_integer(conversation))}
+  attr :q, :map, required: true
+  attr :more, :list, required: true
+
+  attr :label_for, :string,
+    default: nil,
+    doc: "the field the question's text labels, for a one-field question"
+
+  # Who asks, when, how many more wait, and the question itself.
+  defp question_header(assigns) do
+    ~H"""
+    <div id={"question-#{dom_key(@q.qid)}"} class="flex items-start gap-1.5">
+      <.icon
+        name="hero-chat-bubble-left-ellipsis-micro"
+        class="mt-px size-4 shrink-0 text-warning"
+      />
+      <div class="min-w-0">
+        <div class="text-[11px] font-medium text-chip-warning-fg">
+          The agent asks
+          <span class="font-normal text-fg-secondary">
+            · {local_time(@q.inserted_at)}
+          </span>
+          <span
+            :if={@more != []}
+            id="questions-more"
+            class="font-normal text-fg-secondary"
+          >
+            · {length(@more)} more after this
+          </span>
+        </div>
+        <%!-- pre-wrap keeps the question's line breaks, so no whitespace around the text --%>
+        <label
+          :if={@label_for}
+          for={@label_for}
+          class="block max-h-40 overflow-y-auto whitespace-pre-wrap"
+          phx-no-format
+        >{@q.text}</label>
+      </div>
+    </div>
+    """
   end
 
-  def handle_event("answer", %{"qid" => qid, "text" => text}, socket) do
-    case Coordinator.answer(socket.assigns.run.id, qid, String.trim(text)) do
-      {:ok, _} ->
-        {:noreply, socket |> assign_questions() |> put_flash(:info, "Answer sent")}
+  attr :field, :map, required: true, doc: "a field of an opencode form"
+  attr :form, Phoenix.HTML.Form, required: true
+  attr :id, :string, required: true
 
-      {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Could not send the answer: #{inspect(reason)}")}
+  # A field of a question form, as its type asks: a choice of one (radio buttons), of several (checkboxes), a
+  # yes or no (a toggle), or text. A field that takes a custom answer has a text field beside its options.
+  defp question_field(%{field: %{"type" => type}} = assigns) when type in ["single", "multi"] do
+    ~H"""
+    <fieldset id={@id} data-field-type={@field["type"]} class="fieldset min-w-0 gap-1 p-0">
+      <legend class="fieldset-legend p-0 text-[13px] font-medium text-base-content">
+        {@field["title"]}
+      </legend>
+      <p :if={@field["description"]} class="text-xs text-fg-secondary">{@field["description"]}</p>
+      <label
+        :for={{option, index} <- Enum.with_index(@field["options"] || [])}
+        for={"#{@id}-#{index}"}
+        class="flex cursor-pointer items-start gap-2 rounded-field px-1.5 py-1 transition-colors hover:bg-base-200"
+      >
+        <input
+          type={if(@field["type"] == "single", do: "radio", else: "checkbox")}
+          id={"#{@id}-#{index}"}
+          name={
+            if(@field["type"] == "single",
+              do: "answer[#{@field["key"]}]",
+              else: "answer[#{@field["key"]}][]"
+            )
+          }
+          value={option["label"]}
+          class={[
+            "mt-0.5",
+            if(@field["type"] == "single",
+              do: "radio radio-xs radio-primary",
+              else: "checkbox checkbox-xs checkbox-primary"
+            )
+          ]}
+        />
+        <span class="min-w-0 text-[13px]">
+          <span class="block">{option["label"]}</span>
+          <span :if={option["description"]} class="block text-xs text-fg-secondary">
+            {option["description"]}
+          </span>
+        </span>
+      </label>
+      <.input
+        :if={@field["custom"]}
+        id={"#{@id}-custom"}
+        name={"custom[#{@field["key"]}]"}
+        value=""
+        placeholder={
+          if(@field["options"] in [nil, []], do: "Your answer", else: "Or your own answer")
+        }
+      />
+    </fieldset>
+    """
+  end
+
+  defp question_field(%{field: %{"type" => "confirm"}} = assigns) do
+    ~H"""
+    <div id={@id} data-field-type="confirm" class="fieldset min-w-0 p-0">
+      <label for={"#{@id}-toggle"} class="flex cursor-pointer items-start gap-2">
+        <input type="hidden" name={"answer[#{@field["key"]}]"} value="false" />
+        <input
+          type="checkbox"
+          id={"#{@id}-toggle"}
+          name={"answer[#{@field["key"]}]"}
+          value="true"
+          class="toggle toggle-sm toggle-primary mt-0.5"
+        />
+        <span class="min-w-0 text-[13px]">
+          <span class="block font-medium">{@field["title"]}</span>
+          <span :if={@field["description"]} class="block text-xs text-fg-secondary">
+            {@field["description"]}
+          </span>
+        </span>
+      </label>
+    </div>
+    """
+  end
+
+  defp question_field(assigns) do
+    ~H"""
+    <div id={@id} data-field-type={@field["type"]} class="min-w-0">
+      <.input
+        field={@form[@field["key"]]}
+        id={"#{@id}-text"}
+        type="textarea"
+        rows="2"
+        label={@field["title"]}
+        placeholder={@field["description"]}
+      />
+    </div>
+    """
+  end
+
+  @impl true
+  def handle_event("select", %{"conversation" => conversation}, socket) do
+    {:noreply, select(socket, conversation)}
+  end
+
+  def handle_event("answer", %{"qid" => qid} = params, socket) do
+    case Enum.find(socket.assigns.open_questions, &(&1.qid == qid)) do
+      nil ->
+        {:noreply,
+         socket |> assign_questions() |> put_flash(:error, "This question is no longer open")}
+
+      question ->
+        case Coordinator.answer(socket.assigns.run.id, qid, answer(question, params)) do
+          {:ok, _} ->
+            {:noreply, socket |> assign_questions() |> put_flash(:info, "Answer sent")}
+
+          {:error, reason} ->
+            {:noreply, put_flash(socket, :error, "Could not send the answer: #{inspect(reason)}")}
+        end
     end
   end
 
@@ -608,11 +752,8 @@ defmodule ConductorWeb.RunLive do
     form = if socket.assigns.run.status == :failed, do: "continue", else: "prompt"
 
     case Coordinator.message(socket.assigns.run.id, String.trim(text)) do
-      {:ok, id} ->
-        {:noreply,
-         socket
-         |> assign(sent: Map.put(socket.assigns.sent, id, String.trim(text)))
-         |> push_event("prompt:sent", %{id: form})}
+      {:ok, _id} ->
+        {:noreply, push_event(socket, "prompt:sent", %{id: form})}
 
       {:error, reason} ->
         {:noreply, put_flash(socket, :error, message_error(reason))}
@@ -639,6 +780,54 @@ defmodule ConductorWeb.RunLive do
     end
   end
 
+  # How a question is answered: Conductor's own (no form) with text, a form of one free-text field as a message,
+  # any other form field by field.
+  defp question_mode(%{form: %{"fields" => [%{"type" => "text"} = field]}}),
+    do: if(field["options"] in [nil, []], do: {:field, field["key"]}, else: :form)
+
+  defp question_mode(%{form: %{"fields" => [_ | _]}}), do: :form
+  defp question_mode(_question), do: :text
+
+  defp answer(question, params) do
+    case question_mode(question) do
+      :text ->
+        String.trim(params["text"] || "")
+
+      {:field, key} ->
+        %{key => String.trim(params["text"] || "")}
+
+      :form ->
+        form_reply(question.form["fields"], params["answer"] || %{}, params["custom"] || %{})
+    end
+  end
+
+  # A reply to a form: per field its text, the label chosen (or the custom answer typed instead), the labels
+  # chosen (and the custom answer), or yes or no.
+  defp form_reply(fields, answers, custom) do
+    Map.new(fields, fn %{"key" => key} = field ->
+      typed = String.trim(custom[key] || "")
+
+      value =
+        case field["type"] do
+          "single" ->
+            if typed != "", do: typed, else: answers[key] || ""
+
+          "multi" ->
+            chosen = answers[key] |> List.wrap() |> Enum.reject(&(&1 == ""))
+            if typed != "", do: chosen ++ [typed], else: chosen
+
+          "confirm" ->
+            answers[key] == "true"
+
+          _text ->
+            text = String.trim(answers[key] || "")
+            if text == "", do: typed, else: text
+        end
+
+      {key, value}
+    end)
+  end
+
   @impl true
   # Another run: it only matters here as another attempt of the same issue.
   def handle_info(
@@ -659,26 +848,32 @@ defmodule ConductorWeb.RunLive do
 
   def handle_info({:run_updated, run}, socket) do
     run = Runs.get_run!(run.id)
-    socket = if Run.terminal?(run), do: socket |> close_tail() |> assign(inbox: []), else: socket
+    socket = if Run.terminal?(run), do: assign(socket, inbox: []), else: socket
 
     {:noreply,
-     assign(socket,
+     socket
+     |> assign(
        run: run,
        history: Runs.status_history(run.id),
        retryable?: Runs.retryable?(run),
        continuable?: Runs.continuable?(run)
-     )}
+     )
+     |> assign_live()}
   end
 
   def handle_info({:question, _question}, socket), do: {:noreply, assign_questions(socket)}
 
+  def handle_info({:question_withdrawn, _question}, socket),
+    do: {:noreply, assign_questions(socket)}
+
   def handle_info({:agent_event, %{conversation: conversation, role: role, event: event}}, socket) do
     # Messages go to the head agent, whichever conversation is on show.
     socket = if role == "head", do: track_inbox(socket, event), else: socket
-    socket = track_live(socket, conversation, event)
+    previous = socket.assigns.lives[conversation]
 
     socket =
       socket
+      |> track_live(conversation, event)
       |> track_model(conversation, event)
       |> track_end(conversation, event)
       |> track_compaction(conversation, event)
@@ -693,37 +888,15 @@ defmodule ConductorWeb.RunLive do
       end
 
     if conversation == socket.assigns.selected do
-      {:noreply, apply_event(socket, conversation, event)}
+      {:noreply, socket |> apply_event(conversation, event, previous) |> assign_live()}
     else
       {:noreply, socket}
     end
   end
 
-  defp track_compaction(socket, conversation, %{"type" => "snapshot"} = event),
-    do: put_compaction(socket, conversation, event["compactionFailure"])
-
-  defp track_compaction(socket, conversation, %{"type" => "update"} = event)
-       when is_map_key(event, "compactionFailure"),
-       do: put_compaction(socket, conversation, event["compactionFailure"])
-
-  defp track_compaction(socket, _conversation, _event), do: socket
-
-  defp put_compaction(socket, conversation, failure) do
-    failures =
-      case failure do
-        %{"error" => error} when is_binary(error) ->
-          Map.put(socket.assigns.compaction_failures, conversation, error)
-
-        _ ->
-          Map.delete(socket.assigns.compaction_failures, conversation)
-      end
-
-    assign(socket, compaction_failures: failures)
-  end
-
   # What waits in the head agent's inbox: the messages it has not read yet.
   defp track_inbox(socket, %{"live" => %{"inbox" => items}}) when is_list(items),
-    do: assign(socket, inbox: Enum.reject(items, &(&1["mode"] == "write")))
+    do: assign(socket, inbox: items)
 
   defp track_inbox(socket, _event), do: socket
 
@@ -741,278 +914,205 @@ defmodule ConductorWeb.RunLive do
   defp track_model(socket, _conversation, %{"type" => "snapshot"}),
     do: assign(socket, models: Runs.conversation_models(socket.assigns.run.id))
 
-  defp track_model(socket, conversation, %{"type" => "update", "entries" => entries}) do
-    model =
-      Enum.find_value(entries, fn
-        %{"kind" => "pi.assistant", "model" => [message | _]} -> Runs.entry_model(message)
-        _ -> nil
-      end)
-
-    if model,
-      do: assign(socket, models: Map.put(socket.assigns.models, conversation, model)),
-      else: socket
+  defp track_model(socket, conversation, event) do
+    case Enum.find_value(messages(event), &Runs.message_model/1) do
+      nil -> socket
+      model -> assign(socket, models: Map.put(socket.assigns.models, conversation, model))
+    end
   end
 
-  defp track_model(socket, _conversation, _event), do: socket
-
-  # How a conversation last left off, from the events that say so; a snapshot may bring entries this page missed.
+  # How a conversation last left off, from its newest message; while it is busy it is at work, whatever that says.
   defp track_end(socket, _conversation, %{"type" => "snapshot"}),
     do: assign(socket, ends: Runs.conversation_ends(socket.assigns.run.id))
 
-  # While a run is under way the conversation is at work, whatever its last entry says.
-  defp track_end(socket, conversation, %{"type" => "update"} = event) do
-    socket =
-      Enum.reduce(event["entries"] || [], socket, fn %{"kind" => kind} = entry, socket ->
-        message = List.first(List.wrap(entry["model"])) || %{}
-        put_end(socket, conversation, kind, message["stopReason"])
+  defp track_end(socket, conversation, event) do
+    last =
+      event
+      |> messages()
+      |> Enum.reject(&(&1["type"] == "compaction"))
+      |> Enum.max_by(&(get_in(&1, ["time", "created"]) || 0), fn -> nil end)
+
+    ended =
+      cond do
+        match?(%{"live" => %{"busy" => true}}, event) -> :working
+        last -> Runs.conversation_end(last)
+        true -> nil
+      end
+
+    if ended,
+      do: assign(socket, ends: Map.put(socket.assigns.ends, conversation, ended)),
+      else: socket
+  end
+
+  # A conversation's last compaction says whether its context could be compacted.
+  defp track_compaction(socket, _conversation, %{"type" => "snapshot"}),
+    do: assign(socket, compaction_failures: Runs.compaction_failures(socket.assigns.run.id))
+
+  defp track_compaction(socket, conversation, event) do
+    Enum.reduce(messages(event), socket, fn
+      %{"type" => "compaction", "status" => "failed"} = message, socket ->
+        error = get_in(message, ["error", "message"]) || "Compaction failed"
+        failures = Map.put(socket.assigns.compaction_failures, conversation, error)
+        assign(socket, compaction_failures: failures)
+
+      %{"type" => "compaction", "status" => "completed"}, socket ->
+        assign(socket,
+          compaction_failures: Map.delete(socket.assigns.compaction_failures, conversation)
+        )
+
+      _message, socket ->
+        socket
+    end)
+  end
+
+  defp messages(event) do
+    (event["messages"] || [])
+    |> Enum.filter(&is_map/1)
+    |> Enum.sort_by(&(get_in(&1, ["time", "created"]) || 0))
+  end
+
+  # A snapshot follows an attach; the database already holds its messages, so reload from there.
+  defp apply_event(socket, conversation, %{"type" => "snapshot"}, _previous),
+    do: select(socket, conversation)
+
+  # Messages come before the live state they go with: an answer is in the transcript before its stream goes away.
+  defp apply_event(socket, conversation, event, previous) do
+    result =
+      Enum.reduce_while(messages(event), {socket.assigns.transcript, []}, fn message,
+                                                                             {state, ops} ->
+        case add_entry(state, message["id"], message["type"], message) do
+          {:ok, state, more} -> {:cont, {state, ops ++ more}}
+          :reload -> {:halt, :reload}
+        end
       end)
 
-    case event["live"] do
-      %{"busy" => true} -> put_end(socket, conversation, "pi.user", nil)
-      _ -> socket
-    end
-  end
+    case result do
+      :reload ->
+        select(socket, conversation)
 
-  defp track_end(socket, _conversation, _event), do: socket
-
-  defp put_end(socket, _conversation, "pi.system", _stop), do: socket
-
-  defp put_end(socket, conversation, kind, stop),
-    do:
-      assign(socket,
-        ends: Map.put(socket.assigns.ends, conversation, Runs.conversation_end(kind, stop))
-      )
-
-  # A snapshot follows an attach; the database already holds its entries, so reload from there.
-  defp apply_event(socket, conversation, %{"type" => "snapshot"} = event) do
-    socket |> select(conversation) |> put_live(event["live"])
-  end
-
-  # Entries come before the live state they go with: an answer is in the transcript before its stream goes away.
-  defp apply_event(socket, conversation, %{"type" => "update"} = event) do
-    socket = Enum.reduce(event["entries"] || [], socket, &apply_entry(&2, conversation, &1))
-    if event["live"], do: put_live(socket, event["live"]), else: socket
-  end
-
-  defp apply_event(socket, _conversation, _event), do: socket
-
-  # Only messages are shown as they come; other entries are stored and show once the transcript is read again.
-  defp apply_entry(socket, conversation, %{"kind" => kind, "model" => [_ | _]} = entry) do
-    item = item(conversation, entry)
-
-    calling =
-      Enum.find(Map.values(socket.assigns.groups), &(result_call_id(entry) in open_calls(&1)))
-
-    cond do
-      kind == "pi.system" ->
+      {state, ops} ->
         socket
-
-      kind == "pi.tool-result" and calling != nil ->
-        socket |> assign(busy: true) |> put_group(put_result(calling, entry))
-
-      true ->
-        socket = assign(socket, busy: awaiting?(item))
-        socket = assign(socket, :transcript_changes, [])
-        socket = Enum.reduce(parts(item), socket, &add_part(&2, &1))
-        socket = if socket.assigns.busy, do: socket, else: close_tail(socket)
-        flush_transcript_changes(socket)
+        |> assign(transcript: state)
+        |> apply_ops(ops)
+        |> refresh_outputs(previous)
     end
   end
 
-  defp apply_entry(socket, _conversation, _entry), do: socket
-
-  # The live state as the runner sent it: the answer being streamed and the tools running now.
-  defp put_live(socket, %{} = live) do
-    message = live["message"] || %{}
-
-    tools =
-      for tool <- live["tools"] || [] do
-        %{
-          id: tool["callId"],
-          name: tool["name"],
-          args: tool["args"] || %{},
-          output: tail(tool["output"] || "")
-        }
-      end
-
-    socket =
-      assign(socket,
-        live_text: message["text"] || "",
-        live_thinking: message["thinking"] || "",
-        live_tools: tools
-      )
-
-    if live["message"] || tools != [], do: assign(socket, busy: true), else: socket
+  # A message can add an answer and fold it in the same update. LiveView keeps pending inserts even when a delete
+  # follows them in the same render, so only the last operation on each item is published.
+  defp apply_ops(socket, ops) do
+    ops
+    |> Enum.reverse()
+    |> Enum.uniq_by(fn
+      {:insert, item} -> item.id
+      {:delete, id} -> id
+    end)
+    |> Enum.reverse()
+    |> Enum.reduce(socket, fn
+      {:insert, item}, socket -> stream_insert(socket, :items, with_output(socket, item))
+      {:delete, id}, socket -> stream_delete_by_dom_id(socket, :items, "items-" <> id)
+    end)
   end
 
-  defp put_live(socket, _live),
-    do: assign(socket, live_text: "", live_thinking: "", live_tools: [])
+  # The output a running shell command has put out so far shows on its call; the answers whose calls got more of
+  # it are shown again.
+  defp refresh_outputs(socket, previous) do
+    before = (previous || %{})["output"] || %{}
+    now = outputs(socket)
 
-  defp tail(text) when byte_size(text) > @tool_output_max,
-    do: String.slice(text, -@tool_output_max, @tool_output_max)
+    if before == now do
+      socket
+    else
+      changed =
+        Enum.filter(Map.keys(Map.merge(before, now)), &(before[&1] != now[&1])) |> MapSet.new()
 
-  defp tail(text), do: text
+      socket.assigns.transcript.turn
+      |> Enum.filter(fn message -> Enum.any?(call_ids(message), &MapSet.member?(changed, &1)) end)
+      |> Enum.reduce(socket, fn message, socket ->
+        item = %{
+          id: item_id(socket.assigns.selected, message["id"]),
+          kind: "assistant",
+          message: message,
+          output: %{}
+        }
+
+        stream_insert(socket, :items, with_output(socket, item))
+      end)
+    end
+  end
+
+  defp with_output(socket, %{kind: "assistant", message: message} = item),
+    do: %{item | output: Map.take(outputs(socket), call_ids(message))}
+
+  defp with_output(_socket, item), do: item
+
+  defp outputs(socket),
+    do: (socket.assigns.lives[socket.assigns.selected] || %{})["output"] || %{}
 
   defp select(socket, conversation) do
-    items =
-      if conversation,
-        do: Runs.list_events(socket.assigns.run.id, conversation),
-        else: []
+    role =
+      case List.keyfind(socket.assigns.conversations, conversation, 0) do
+        {_conversation, role} -> role
+        nil -> "head"
+      end
 
-    items = Enum.map(items, &item/1)
+    events = if conversation, do: Runs.list_events(socket.assigns.run.id, conversation), else: []
+    {items, state} = transcript(conversation, role, events)
+    socket = assign(socket, selected: conversation, transcript: state)
+
+    socket
+    |> stream(:items, Enum.map(items, &with_output(socket, &1)), reset: true)
+    |> assign_live()
+  end
+
+  # What the conversation on show is doing now: the answer it is writing, the output of commands whose answer is
+  # not shown yet, and whether it is at work with nothing to show for it.
+  defp assign_live(socket) do
+    %{selected: selected, transcript: transcript, run: run} = socket.assigns
+    live = socket.assigns.lives[selected]
+    turn = transcript.turn
+    streaming = (live || %{})["streaming"] || %{}
+    message = Enum.find(turn, &(&1["id"] == streaming["message"]))
+    done? = message == nil and MapSet.member?(transcript.known, streaming["message"])
+
+    shown = fn type ->
+      text = streaming[type] || ""
+      if done? or (message && has_part?(message, type)), do: "", else: text
+    end
+
+    calls = turn |> Enum.flat_map(&call_ids/1) |> MapSet.new()
+
+    live_outputs =
+      for {id, output} <- (live || %{})["output"] || %{},
+          output != "",
+          not MapSet.member?(calls, id),
+          do: {id, truncate(output, 8000)}
 
     busy =
-      socket.assigns.run.status == :running and
-        latest_attempt?(socket.assigns.conversations, conversation) and
-        awaiting?(List.last(items))
+      case live do
+        nil ->
+          run.status == :running and latest_attempt?(socket.assigns.conversations, selected) and
+            socket.assigns.ends[selected] in [nil, :working]
 
-    # The agent is still adding to the steps at the end.
-    {parts, turn} = transcript(items)
-
-    parts =
-      case Enum.split(parts, -1) do
-        {parts, [%{kind: kind} = tail]} when busy and kind in ["steps", "response"] ->
-          parts ++ [%{tail | active: true}]
-
-        {parts, last} ->
-          parts ++ last
+        live ->
+          live["busy"] == true
       end
 
-    turn = %{
-      turn
-      | parts: Enum.map(turn.parts, fn part -> Enum.find(parts, part, &(&1.id == part.id)) end)
-    }
+    text = shown.("text")
+    reasoning = shown.("reasoning")
 
-    groups =
-      for part <- parts,
-          part[:active] == true or open_calls(part) != [],
-          into: %{},
-          do: {part.id, part}
-
-    tail = Enum.find_value(parts, &(&1[:active] && &1.id))
-
-    socket
-    |> assign(selected: conversation)
-    |> assign(busy: busy, groups: groups, tail: tail, turn: turn)
-    |> assign(first_prompt: Enum.find_value(items, &(&1.kind == "pi.user" && &1.id)))
-    |> stream(:items, parts, reset: true)
-    |> put_live(socket.assigns[:lives][conversation])
-  end
-
-  # `groups` keeps the groups of steps that can still change: those waiting for a tool result, to put it on its
-  # call, and the one at the end (`tail`), which takes the steps that follow until something else comes.
-  defp add_part(socket, %{kind: "steps"} = part) do
-    case socket.assigns.groups[socket.assigns.tail] do
-      nil -> socket |> assign(tail: part.id) |> put_group(%{part | active: true})
-      %{kind: "steps"} = tail -> put_group(socket, add_steps(tail, part))
-      _ -> socket |> close_tail() |> add_part(part)
-    end
-  end
-
-  # What the agent is told starts a turn. The first thing the conversation on show is told is the issue, as
-  # `transcript/1` marks it in a transcript that is loaded; `first_prompt` is its id, also when it comes again
-  # (a conversation that opens on its first event has loaded it already).
-  defp add_part(socket, %{kind: "pi.user"} = part) do
-    first = socket.assigns.first_prompt || part.id
-    part = if part.id == first, do: Map.put(part, :first, true), else: part
-
-    socket
-    |> close_tail()
-    |> assign(first_prompt: first, turn: %{started: sent_at(part), parts: []})
-    |> change_transcript(:insert, part)
-  end
-
-  # The answer ends the turn: what led up to it folds into one part. The steps at the end are closed in the fold
-  # itself, without publishing an intermediate update.
-  defp add_part(socket, %{final: true} = part) do
-    turn = socket.assigns.turn
-    tail = socket.assigns.groups[socket.assigns.tail]
-
-    closed =
-      Enum.map(turn.parts, &if(tail && &1.id == tail.id, do: %{tail | active: false}, else: &1))
-
-    socket =
-      case work(%{turn | parts: closed}, part) do
-        [%{kind: "work"} = work] ->
-          closed
-          |> Enum.reduce(socket, &change_transcript(&2, :delete, &1))
-          |> assign(tail: nil, groups: Map.drop(socket.assigns.groups, Enum.map(closed, & &1.id)))
-          |> change_transcript(:insert, work)
-
-        _parts ->
-          close_tail(socket)
-      end
-
-    socket |> assign(turn: %{started: nil, parts: []}) |> change_transcript(:insert, part)
-  end
-
-  defp add_part(socket, %{kind: "response"} = part) do
-    socket = close_tail(socket)
-
-    if call_ids(part) != [] do
-      socket |> assign(tail: part.id) |> put_group(%{part | active: true})
-    else
-      put_part(socket, part)
-    end
-  end
-
-  defp add_part(socket, part), do: socket |> close_tail() |> put_part(part)
-
-  defp put_group(socket, group) do
-    groups =
-      if group.id == socket.assigns.tail or open_calls(group) != [],
-        do: Map.put(socket.assigns.groups, group.id, group),
-        else: Map.delete(socket.assigns.groups, group.id)
-
-    socket |> assign(groups: groups) |> put_part(group)
-  end
-
-  # Shows a part of the turn that is going on, new or changed, and keeps it for when the turn folds.
-  defp put_part(socket, part) do
-    turn = socket.assigns.turn
-
-    parts =
-      if Enum.any?(turn.parts, &(&1.id == part.id)),
-        do: Enum.map(turn.parts, &if(&1.id == part.id, do: part, else: &1)),
-        else: turn.parts ++ [part]
-
-    socket |> assign(turn: %{turn | parts: parts}) |> change_transcript(:insert, part)
-  end
-
-  # A message can update a group and then fold it, or add a response that immediately goes into the fold.
-  # LiveView keeps pending inserts even when stream_delete follows them in the same render. Publish only
-  # the last operation for each row so a folded row cannot be reinserted alongside its work group.
-  defp change_transcript(socket, operation, part) do
-    case socket.assigns[:transcript_changes] do
-      nil -> apply_transcript_change(socket, {operation, part})
-      changes -> assign(socket, :transcript_changes, [{operation, part} | changes])
-    end
-  end
-
-  defp flush_transcript_changes(socket) do
-    changes =
-      socket.assigns.transcript_changes
-      |> Enum.uniq_by(fn {_operation, part} -> part.id end)
-      |> Enum.reverse()
-
-    socket
-    |> assign(:transcript_changes, nil)
-    |> then(
-      &Enum.reduce(changes, &1, fn change, socket -> apply_transcript_change(socket, change) end)
+    assign(socket,
+      live_text: text,
+      live_reasoning: reasoning,
+      live_outputs: Enum.sort(live_outputs),
+      indicator?:
+        busy == true and run.status == :running and text == "" and reasoning == "" and
+          live_outputs == [] and not Enum.any?(turn, &running?/1)
     )
   end
 
-  defp apply_transcript_change(socket, {:insert, part}), do: stream_insert(socket, :items, part)
-  defp apply_transcript_change(socket, {:delete, part}), do: stream_delete(socket, :items, part)
-
-  defp close_tail(socket) do
-    case socket.assigns.groups[socket.assigns.tail] do
-      nil -> assign(socket, tail: nil)
-      tail -> socket |> assign(tail: nil) |> put_group(%{tail | active: false})
-    end
-  end
-
-  # A subtask's tab is its issue number (`sub:#12` is `#12`); one that ran more than once also counts its attempts.
+  # A subagent's tab is its title (`sub:Fix the tests` is `Fix the tests`); one that ran more than once also counts
+  # its attempts.
   defp tab_labels(conversations) do
     attempts = Enum.frequencies_by(conversations, &elem(&1, 1))
 
@@ -1033,7 +1133,7 @@ defmodule ConductorWeb.RunLive do
   end
 
   # The state of a conversation, as the tab's dot and title say it. The head follows the run. A subagent follows its
-  # last entry (what `Runs.conversation_ends/1` reads), but one that ended in an error has failed, and one that is
+  # last message (what `Runs.conversation_ends/1` reads), but one that ended in an error has failed, and one that is
   # over (an earlier attempt, or the run is) is done whatever it ended with.
   defp tab_state(run, conversations, ends, conversation) do
     ended = ends[conversation]
@@ -1090,11 +1190,8 @@ defmodule ConductorWeb.RunLive do
       else: models[selected]
   end
 
-  defp model_id(%{"provider" => provider, "modelId" => id}), do: "#{provider}/#{id}"
-  defp model_id(%{"modelId" => id}), do: id
-
-  defp model_text(%{"reasoning" => level} = model) when is_binary(level),
-    do: "#{model_id(model)} · #{level}"
+  defp model_text(%{"variant" => variant} = model) when variant not in [nil, ""],
+    do: "#{model_id(model)} · #{variant}"
 
   defp model_text(model), do: model_id(model)
 
@@ -1146,8 +1243,16 @@ defmodule ConductorWeb.RunLive do
     end
   end
 
+  # A question id as part of a DOM id: Conductor's own are `end:<message id>`.
+  defp dom_key(key), do: String.replace(to_string(key), ~r/[^A-Za-z0-9_-]/, "-")
+
   defp assign_questions(socket) do
     questions = Runs.list_questions(socket.assigns.run.id)
-    assign(socket, open_questions: Enum.filter(questions, &is_nil(&1.answered_at)))
+    open = Enum.filter(questions, &is_nil(&1.answered_at))
+
+    assign(socket,
+      open_questions: open,
+      answer_form: to_form(%{}, as: :answer)
+    )
   end
 end

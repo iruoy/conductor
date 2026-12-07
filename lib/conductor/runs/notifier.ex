@@ -22,5 +22,9 @@ defmodule Conductor.Runs.Notifier do
     Phoenix.PubSub.broadcast(@pubsub, "run:" <> question.run_id, {:question, question})
   end
 
+  def notify(%{data: %Question{} = question, action: %{type: :destroy}}) do
+    Phoenix.PubSub.broadcast(@pubsub, "run:" <> question.run_id, {:question_withdrawn, question})
+  end
+
   def notify(_notification), do: :ok
 end

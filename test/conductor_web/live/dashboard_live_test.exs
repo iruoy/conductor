@@ -8,7 +8,8 @@ defmodule ConductorWeb.DashboardLiveTest do
 
   setup %{tmp_dir: dir} do
     project = project_fixture(%{repo: repo_fixture(%{clone_url: git_remote(dir)})})
-    settings_fixture()
+    # Paused, so the coordinator leaves the runs the tests insert as they are.
+    settings_fixture(%{max_concurrent: 0})
     stub_github()
     start_workers(dir)
     %{project: project}
@@ -61,58 +62,44 @@ defmodule ConductorWeb.DashboardLiveTest do
 
     view |> element("#log-shop-1-1") |> render_click()
 
-    send_event = fn event ->
-      Runs.ingest(%{
-        "type" => "agent_event",
-        "run_id" => run.id,
-        "conversation" => 1,
-        "role" => "head",
-        "event" => event
-      })
-    end
+    head = Conductor.FakeOpenCode.head(run.id)
+    send_event = &Runs.record_feed(run.id, head, "head", &1)
 
     answer = %{
-      "id" => 2,
-      "kind" => "pi.assistant",
-      "model" => [
+      "id" => "msg_2",
+      "type" => "assistant",
+      "finish" => "tool-calls",
+      "time" => %{"created" => 2},
+      "content" => [
+        %{"type" => "text", "text" => "Looking around"},
         %{
-          "role" => "assistant",
-          "stopReason" => "toolUse",
-          "content" => [
-            %{"type" => "text", "text" => "Looking around"},
-            %{
-              "type" => "toolCall",
-              "id" => "c1",
-              "name" => "bash",
-              "arguments" => %{"command" => "ls -la"}
-            }
-          ]
+          "type" => "tool",
+          "id" => "c1",
+          "name" => "shell",
+          "state" => %{"status" => "completed", "input" => %{"command" => "ls -la"}}
         }
       ]
     }
 
-    send_event.(%{"type" => "update", "entries" => [answer]})
+    send_event.(%{"type" => "update", "messages" => [answer]})
     assert has_element?(view, "#log-log-1", "Looking around")
-    assert has_element?(view, "#log-log-2", "bash ls -la")
+    assert has_element?(view, "#log-log-2", "shell ls -la")
 
-    live = %{"busy" => true, "message" => nil, "tools" => [], "inbox" => []}
+    # The same message re-sent as its calls progress is not logged again.
+    send_event.(%{"type" => "update", "messages" => [answer]})
+    refute has_element?(view, "#log-log-3")
+
     retry = %{"attempt" => 1, "at" => 123, "error" => "overloaded"}
-    send_event.(%{"type" => "update", "live" => Map.put(live, "retry", retry)})
+    retrying = %{"id" => "msg_3", "type" => "assistant", "retry" => retry, "content" => []}
+    send_event.(%{"type" => "update", "messages" => [retrying]})
     assert has_element?(view, "#log-log-3", "retrying: overloaded")
 
-    # The same retry in a later live state is not logged again; the next one is.
-    send_event.(%{
-      "type" => "update",
-      "live" => Map.merge(live, %{"retry" => retry, "inbox" => [%{"id" => 3, "mode" => "steer"}]})
-    })
-
+    # The same retry again is not logged again; the next one is.
+    send_event.(%{"type" => "update", "messages" => [retrying]})
     refute has_element?(view, "#log-log-4")
 
-    send_event.(%{
-      "type" => "update",
-      "live" => Map.put(live, "retry", %{retry | "attempt" => 2, "at" => 456})
-    })
-
+    next = %{retrying | "retry" => %{retry | "attempt" => 2, "at" => 456}}
+    send_event.(%{"type" => "update", "messages" => [next]})
     assert has_element?(view, "#log-log-4", "retrying: overloaded")
 
     view |> element("#retry-shop-1-1") |> render_click()

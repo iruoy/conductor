@@ -1,0 +1,144 @@
+defmodule Conductor.OpenCode.Client do
+  @moduledoc """
+  The few routes of the opencode v2 HTTP API that Conductor uses, over `Req`.
+
+  Every call answers `{:ok, data}` (the `data` of the response body) or `{:error, reason}`. The server is the one
+  `Conductor.OpenCode.Server` starts; its URL and password come from `config :conductor, Conductor.OpenCode`.
+  """
+
+  def info, do: get("/api/info", [])
+
+  def models(directory), do: get("/api/model", location: directory)
+
+  def create_session(attrs), do: post("/api/session", attrs)
+
+  def get_session(id), do: get("/api/session/#{id}", [])
+
+  def update_session(id, attrs), do: request(:patch, "/api/session/#{id}", json: attrs)
+
+  def list_sessions(params \\ []), do: get("/api/session", params)
+
+  def active_sessions, do: get("/api/session/active", [])
+
+  @doc "Sends a message; it returns once queued, not when the agent finishes. With the same `id` it is a no-op."
+  def prompt(session, attrs), do: post("/api/session/#{session}/prompt", attrs)
+
+  def interrupt(session), do: request(:post, "/api/session/#{session}/interrupt", [])
+
+  def forms(session), do: get("/api/session/#{session}/form", [])
+
+  def reply_form(session, form, answer),
+    do: post("/api/session/#{session}/form/#{form}/reply", %{answer: answer})
+
+  @doc "Every message of a session, oldest first."
+  def messages(session) do
+    with {:ok, messages, _cursor} <- messages_after(session, nil), do: {:ok, messages}
+  end
+
+  @doc """
+  The messages after `cursor`, oldest first, and the cursor to pass next time for the ones after those. A `nil`
+  cursor reads from the start. The cursor is opencode's own, opaque: it marks the last message read.
+  """
+  def messages_after(session, cursor), do: messages_after(session, cursor, [])
+
+  @page 200
+
+  defp messages_after(session, cursor, acc) do
+    params = if cursor, do: [cursor: cursor, limit: @page], else: [order: "asc", limit: @page]
+
+    case request(:get, "/api/session/#{session}/message", params: params) do
+      {:ok, %{"data" => page} = body} ->
+        acc = acc ++ page
+        next = get_in(body, ["cursor", "next"]) || cursor
+
+        if length(page) == @page and next != cursor,
+          do: messages_after(session, next, acc),
+          else: {:ok, acc, next}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc "One message of a session, as it is now."
+  def message(session, id), do: get("/api/session/#{session}/message/#{id}", [])
+
+  @doc "Input queued for the session that the agent has not read yet."
+  def inbox(session), do: get("/api/session/#{session}/inbox", [])
+
+  @doc "Output of a running shell command from byte `cursor` on: `%{\"output\", \"cursor\", ...}`."
+  def shell_output(shell, directory, cursor),
+    do: get("/api/shell/#{shell}/output", location: directory, cursor: cursor)
+
+  @doc "Asks a decision model typed questions about some input; stateless."
+  def decisions(attrs), do: post("/api/experimental/generate/decisions", attrs)
+
+  def reload(directory), do: request(:post, "/api/location/reload", params: [location: directory])
+
+  @doc "Options for a streaming `Req` request of the server's event stream (`/api/event`): every session's events."
+  def event_request do
+    Req.new(
+      base_url: base_url(),
+      url: "/api/event",
+      auth: {:basic, "opencode:" <> password()},
+      receive_timeout: :infinity,
+      retry: false
+    )
+  end
+
+  def base_url, do: Keyword.fetch!(config(), :url)
+  def password, do: Keyword.fetch!(config(), :password)
+
+  defp get(path, params) do
+    {location, params} = Keyword.pop(params, :location)
+    params = if location, do: [{:location, location} | params], else: params
+
+    case request(:get, path, params: params) do
+      {:ok, %{"data" => data}} -> {:ok, data}
+      other -> other
+    end
+  end
+
+  defp post(path, body) do
+    case request(:post, path, json: body) do
+      {:ok, %{"data" => data}} -> {:ok, data}
+      other -> other
+    end
+  end
+
+  defp request(method, path, options) do
+    options = Keyword.update(options, :params, [], &encode_params/1)
+
+    [
+      method: method,
+      base_url: base_url(),
+      url: path,
+      auth: {:basic, "opencode:" <> password()},
+      retry: false,
+      receive_timeout: 30_000
+    ]
+    |> Keyword.merge(options)
+    |> Keyword.merge(Keyword.get(config(), :req_options, []))
+    |> Req.request()
+    |> case do
+      {:ok, %Req.Response{status: status, body: body}} when status in 200..299 ->
+        {:ok, body}
+
+      {:ok, %Req.Response{status: status, body: body}} ->
+        {:error, "opencode HTTP #{status}: #{inspect(body)}"}
+
+      {:error, exception} ->
+        {:error, Exception.message(exception)}
+    end
+  end
+
+  # The location is a deep object: `location[directory]=/path`.
+  defp encode_params(params) do
+    Enum.map(params, fn
+      {:location, directory} -> {"location[directory]", directory}
+      other -> other
+    end)
+  end
+
+  defp config, do: Application.get_env(:conductor, Conductor.OpenCode, [])
+end

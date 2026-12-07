@@ -43,13 +43,16 @@ defmodule Conductor.PromptTest do
       ]
     }
 
-    prompt = Prompt.render(issue, @project, "feature/1", "staging")
+    prompt = Prompt.render(issue, @project, "feature/1", "staging", "SHOP-1-1")
     assert prompt =~ "# #1: Checkout"
     assert prompt =~ "### #3: UI"
     assert prompt =~ "Status: Todo · Priority: P1 · Size: S · Complexity: low"
     assert prompt =~ "Size: none · Complexity: high · Depends on: #2"
-    assert prompt =~ "run_subagents"
-    assert prompt =~ "move it to In progress with `set_issue_status`"
+    assert prompt =~ "the `subagent` tool"
+    assert prompt =~ "`cdr-SHOP-1-1-low` for low"
+    assert prompt =~ "`cdr-SHOP-1-1-high` for high"
+    refute prompt =~ "cdr-SHOP-1-1-medium"
+    assert prompt =~ "move it to In progress with `conductor_set_issue_status`"
     assert prompt =~ "move it to Done."
     assert prompt =~ "Run `mix test` before every push"
     assert prompt =~ "[#1][#SUBTASK-NUMBER]"
@@ -80,10 +83,16 @@ defmodule Conductor.PromptTest do
     }
 
     prompt =
-      Prompt.render(issue, %{@project | repo: %{@repo | test_command: nil}}, "bugfix/4", "main")
+      Prompt.render(
+        issue,
+        %{@project | repo: %{@repo | test_command: nil}},
+        "bugfix/4",
+        "main",
+        "SHOP-4-1"
+      )
 
     assert prompt =~ "`[#4] Typo`"
-    refute prompt =~ "run_subagents"
+    refute prompt =~ "`subagent` tool"
     refute prompt =~ "before every push"
   end
 end

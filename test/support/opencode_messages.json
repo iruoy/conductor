@@ -1,0 +1,568 @@
+[
+ {
+  "id": "msg_samples_1",
+  "time": {
+   "created": 1796311197306
+  },
+  "text": "Do these steps one tool call at a time: glob for *.ex files; grep for \"hello\"; read demo.ex; edit demo.ex so hello returns :moon; run the shell command `git diff --stat`; run the shell command `ls does-not-exist` (it will fail, that is fine); then reply with a two-line summary.",
+  "type": "user"
+ },
+ {
+  "id": "msg_23c7da683001pLDNcAy49EKeu2",
+  "time": {
+   "created": 1796311197317,
+   "firstToken": 1796311198369,
+   "streamed": 1796311198630,
+   "completed": 1796311198685
+  },
+  "type": "assistant",
+  "agent": "build",
+  "model": {
+   "id": "anthropic/claude-haiku-5.5",
+   "providerID": "openrouter",
+   "variant": "low"
+  },
+  "content": [
+   {
+    "type": "text",
+    "text": "I'll run these one at a time, starting with the glob."
+   },
+   {
+    "type": "tool",
+    "id": "toolu_01H5AmnUuU7JBGkw2h5Hgo2U",
+    "name": "glob",
+    "executed": false,
+    "state": {
+     "status": "completed",
+     "input": {
+      "pattern": "*.ex"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "/work/shop-issues/4/demo.ex"
+      }
+     ],
+     "metadata": {
+      "count": 1,
+      "truncated": false
+     }
+    },
+    "time": {
+     "created": 1796311198618,
+     "ran": 1796311198627,
+     "completed": 1796311198670
+    }
+   }
+  ],
+  "snapshot": {
+   "start": "4a02c54f3a56143afba1618eae0c6c896dd4a3ea",
+   "end": "4a02c54f3a56143afba1618eae0c6c896dd4a3ea",
+   "files": []
+  },
+  "finish": "tool-calls",
+  "rawFinish": "tool_use",
+  "cost": 0.000901985,
+  "tokens": {
+   "input": 4,
+   "output": 69,
+   "reasoning": 0,
+   "cache": {
+    "read": 5446,
+    "write": 6501
+   }
+  }
+ },
+ {
+  "id": "msg_23c7dabe20014ZCO7qmR4z2xuw",
+  "time": {
+   "created": 1796311198692,
+   "firstToken": 1796311199490,
+   "streamed": 1796311199537,
+   "completed": 1796311199574
+  },
+  "type": "assistant",
+  "agent": "build",
+  "model": {
+   "id": "anthropic/claude-haiku-5.5",
+   "providerID": "openrouter",
+   "variant": "low"
+  },
+  "content": [
+   {
+    "type": "tool",
+    "id": "toolu_014dHTZnyVgPLpoQmKoHAHKj",
+    "name": "grep",
+    "executed": false,
+    "state": {
+     "status": "completed",
+     "input": {
+      "pattern": "hello"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "Found 1 matches\n/work/shop-issues/4/demo.ex:\n  Line 2:   def hello, do: :world\n"
+      }
+     ],
+     "metadata": {
+      "matches": 1,
+      "truncated": false
+     }
+    },
+    "time": {
+     "created": 1796311199492,
+     "ran": 1796311199536,
+     "completed": 1796311199556
+    }
+   }
+  ],
+  "snapshot": {
+   "start": "4a02c54f3a56143afba1618eae0c6c896dd4a3ea",
+   "end": "4a02c54f3a56143afba1618eae0c6c896dd4a3ea",
+   "files": []
+  },
+  "finish": "tool-calls",
+  "rawFinish": "tool_use",
+  "cost": 0.00015792,
+  "tokens": {
+   "input": 2,
+   "output": 49,
+   "reasoning": 0,
+   "cache": {
+    "read": 11947,
+    "write": 110
+   }
+  }
+ },
+ {
+  "id": "msg_23c7daf5d001kM0dPU2DaGhLVZ",
+  "time": {
+   "created": 1796311199584,
+   "firstToken": 1796311200225,
+   "streamed": 1796311200409,
+   "completed": 1796311200435
+  },
+  "type": "assistant",
+  "agent": "build",
+  "model": {
+   "id": "anthropic/claude-haiku-5.5",
+   "providerID": "openrouter",
+   "variant": "low"
+  },
+  "content": [
+   {
+    "type": "tool",
+    "id": "toolu_0151SZta4esBUjm1fRbwMuNE",
+    "name": "read",
+    "executed": false,
+    "state": {
+     "status": "completed",
+     "input": {
+      "path": "/work/shop-issues/4/demo.ex"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "Read file /work/shop-issues/4/demo.ex, lines 1-3\n1: defmodule Demo do\n2:   def hello, do: :world\n3: end"
+      }
+     ],
+     "metadata": {
+      "truncated": false
+     }
+    },
+    "time": {
+     "created": 1796311200227,
+     "ran": 1796311200407,
+     "completed": 1796311200415
+    }
+   }
+  ],
+  "snapshot": {
+   "start": "4a02c54f3a56143afba1618eae0c6c896dd4a3ea",
+   "end": "4a02c54f3a56143afba1618eae0c6c896dd4a3ea",
+   "files": []
+  },
+  "finish": "tool-calls",
+  "rawFinish": "tool_use",
+  "cost": 0.00017402,
+  "tokens": {
+   "input": 2,
+   "output": 78,
+   "reasoning": 0,
+   "cache": {
+    "read": 12057,
+    "write": 114
+   }
+  }
+ },
+ {
+  "id": "msg_23c7db2bb001t0nHCmS54oyecA",
+  "time": {
+   "created": 1796311200446,
+   "firstToken": 1796311201127,
+   "streamed": 1796311201473,
+   "completed": 1796311201541
+  },
+  "type": "assistant",
+  "agent": "build",
+  "model": {
+   "id": "anthropic/claude-haiku-5.5",
+   "providerID": "openrouter",
+   "variant": "low"
+  },
+  "content": [
+   {
+    "type": "tool",
+    "id": "toolu_01XnBGZFW1vt2gYZ334ZCkSt",
+    "name": "edit",
+    "executed": false,
+    "state": {
+     "status": "completed",
+     "input": {
+      "path": "/work/shop-issues/4/demo.ex",
+      "oldString": "  def hello, do: :world",
+      "newString": "  def hello, do: :moon"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "Edited demo.ex (1 replacement)"
+      }
+     ],
+     "metadata": {
+      "files": [
+       {
+        "file": "demo.ex",
+        "patch": "Index: demo.ex\n===================================================================\n--- demo.ex\n+++ demo.ex\n@@ -1,3 +1,3 @@\n defmodule Demo do\n-  def hello, do: :world\n+  def hello, do: :moon\n end\n",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1
+       }
+      ],
+      "truncated": false
+     }
+    },
+    "time": {
+     "created": 1796311201128,
+     "ran": 1796311201471,
+     "completed": 1796311201480
+    }
+   }
+  ],
+  "snapshot": {
+   "start": "4a02c54f3a56143afba1618eae0c6c896dd4a3ea",
+   "end": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "files": [
+    "demo.ex"
+   ]
+  },
+  "finish": "tool-calls",
+  "rawFinish": "tool_use",
+  "cost": 0.00021166,
+  "tokens": {
+   "input": 2,
+   "output": 141,
+   "reasoning": 0,
+   "cache": {
+    "read": 12171,
+    "write": 154
+   }
+  }
+ },
+ {
+  "id": "msg_23c7db709001kpV8ikZyftkccO",
+  "time": {
+   "created": 1796311201546,
+   "firstToken": 1796311202679,
+   "streamed": 1796311202965,
+   "completed": 1796311203097
+  },
+  "type": "assistant",
+  "agent": "build",
+  "model": {
+   "id": "anthropic/claude-haiku-5.5",
+   "providerID": "openrouter",
+   "variant": "low"
+  },
+  "content": [
+   {
+    "type": "tool",
+    "id": "toolu_bdrk_01QHZSwXcPKeG3yNCu5ZXyet",
+    "name": "shell",
+    "executed": false,
+    "state": {
+     "status": "completed",
+     "input": {
+      "command": "git diff --stat"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": " demo.ex | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n"
+      }
+     ],
+     "metadata": {
+      "status": "completed",
+      "truncated": false,
+      "exit": 0
+     }
+    },
+    "time": {
+     "created": 1796311202681,
+     "ran": 1796311202963,
+     "completed": 1796311203082
+    }
+   }
+  ],
+  "snapshot": {
+   "start": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "end": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "files": []
+  },
+  "finish": "tool-calls",
+  "rawFinish": "tool_use",
+  "cost": 0.00158645,
+  "tokens": {
+   "input": 2,
+   "output": 51,
+   "reasoning": 0,
+   "cache": {
+    "read": 0,
+    "write": 12486
+   }
+  }
+ },
+ {
+  "id": "msg_23c7dbd1f001lT3rEWRVBuBuDx",
+  "time": {
+   "created": 1796311203105,
+   "firstToken": 1796311206189,
+   "streamed": 1796311206280,
+   "completed": 1796311206327
+  },
+  "type": "assistant",
+  "agent": "build",
+  "model": {
+   "id": "anthropic/claude-haiku-5.5",
+   "providerID": "openrouter",
+   "variant": "low"
+  },
+  "content": [
+   {
+    "type": "tool",
+    "id": "toolu_bdrk_01JJS4NfTMJceRBjsWZ1XSsT",
+    "name": "shell",
+    "executed": false,
+    "state": {
+     "status": "completed",
+     "input": {
+      "command": "ls does-not-exist"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "ls: does-not-exist: No such file or directory\n"
+      },
+      {
+       "type": "text",
+       "text": "Exit code: 1"
+      }
+     ],
+     "metadata": {
+      "status": "completed",
+      "truncated": false,
+      "exit": 1
+     }
+    },
+    "time": {
+     "created": 1796311206191,
+     "ran": 1796311206278,
+     "completed": 1796311206310
+    }
+   }
+  ],
+  "snapshot": {
+   "start": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "end": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "files": []
+  },
+  "finish": "tool-calls",
+  "rawFinish": "tool_use",
+  "cost": 0.000163435,
+  "tokens": {
+   "input": 2,
+   "output": 53,
+   "reasoning": 0,
+   "cache": {
+    "read": 12486,
+    "write": 95
+   }
+  }
+ },
+ {
+  "id": "msg_23c7dc9bc001vqLY46mPpg1fpD",
+  "time": {
+   "created": 1796311206335,
+   "firstToken": 1796311207247,
+   "streamed": 1796311207530,
+   "completed": 1796311207544
+  },
+  "type": "assistant",
+  "agent": "build",
+  "model": {
+   "id": "anthropic/claude-haiku-5.5",
+   "providerID": "openrouter",
+   "variant": "low"
+  },
+  "content": [
+   {
+    "type": "text",
+    "text": "Changed `hello` in `demo.ex` from `:world` to `:moon`; `git diff --stat` reports 1 file changed (1 insertion, 1 deletion).\nThe `ls does-not-exist` command failed as expected with exit code 1 (\"No such file or directory\")."
+   }
+  ],
+  "snapshot": {
+   "start": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "end": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "files": []
+  },
+  "finish": "stop",
+  "rawFinish": "end_turn",
+  "cost": 0.00018276,
+  "tokens": {
+   "input": 2,
+   "output": 93,
+   "reasoning": 0,
+   "cache": {
+    "read": 12581,
+    "write": 82
+   }
+  }
+ },
+ {
+  "id": "msg_23c7dce7c001eolFGuQuSZMhhJ",
+  "time": {
+   "created": 1796311207548
+  },
+  "type": "idle",
+  "outcome": "succeeded"
+ },
+ {
+  "id": "msg_samples_2",
+  "time": {
+   "created": 1796311217709
+  },
+  "text": "Run this shell command: for i in 1 2 3; do echo line $i; sleep 1; done. Then reply OK.",
+  "type": "user"
+ },
+ {
+  "id": "msg_23c7df631001bgu9t4zGt2sSr4",
+  "time": {
+   "created": 1796311217715,
+   "firstToken": 1796311218828,
+   "streamed": 1796311218836,
+   "completed": 1796311221907
+  },
+  "type": "assistant",
+  "agent": "build",
+  "model": {
+   "id": "anthropic/claude-haiku-5.5",
+   "providerID": "openrouter",
+   "variant": "low"
+  },
+  "content": [
+   {
+    "type": "tool",
+    "id": "toolu_bdrk_01VWazohG3Nvc5pdStizpg35",
+    "name": "shell",
+    "executed": false,
+    "state": {
+     "status": "completed",
+     "input": {
+      "command": "for i in 1 2 3; do echo line $i; sleep 1; done"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "line 1\nline 2\nline 3\n"
+      }
+     ],
+     "metadata": {
+      "status": "completed",
+      "truncated": false,
+      "exit": 0
+     }
+    },
+    "time": {
+     "created": 1796311218829,
+     "ran": 1796311218835,
+     "completed": 1796311221881
+    }
+   }
+  ],
+  "snapshot": {
+   "start": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "end": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "files": []
+  },
+  "finish": "tool-calls",
+  "rawFinish": "tool_use",
+  "cost": 0.00017828,
+  "tokens": {
+   "input": 4,
+   "output": 69,
+   "reasoning": 0,
+   "cache": {
+    "read": 12663,
+    "write": 134
+   }
+  }
+ },
+ {
+  "id": "msg_23c7e069d001bnpVDCb3dNWsAe",
+  "time": {
+   "created": 1796311221920,
+   "firstToken": 1796311222784,
+   "streamed": 1796311222793,
+   "completed": 1796311222816
+  },
+  "type": "assistant",
+  "agent": "build",
+  "model": {
+   "id": "anthropic/claude-haiku-5.5",
+   "providerID": "openrouter",
+   "variant": "low"
+  },
+  "content": [
+   {
+    "type": "text",
+    "text": "OK"
+   }
+  ],
+  "snapshot": {
+   "start": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "end": "a8e8611883253533e5944faf10a1dd73526437b6",
+   "files": []
+  },
+  "finish": "stop",
+  "rawFinish": "end_turn",
+  "cost": 0.00014117,
+  "tokens": {
+   "input": 2,
+   "output": 4,
+   "reasoning": 0,
+   "cache": {
+    "read": 12797,
+    "write": 88
+   }
+  }
+ },
+ {
+  "id": "msg_23c7e0a25001mV6SekP4zn1kn8",
+  "time": {
+   "created": 1796311222821
+  },
+  "type": "idle",
+  "outcome": "succeeded"
+ }
+]

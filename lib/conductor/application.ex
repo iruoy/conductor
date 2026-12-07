@@ -17,16 +17,19 @@ defmodule Conductor.Application do
   end
 
   @doc """
-  The runner and everything that talks to it, `rest_for_one`: when the runner exits, the Coordinator and Poller
-  restart after it, and the Coordinator reconciles against the fresh runner.
+  opencode and everything that talks to it, `rest_for_one`: when the opencode server exits, the runner, the
+  Coordinator and the Poller restart after it; the runner resumes the interrupted sessions and the Coordinator
+  reconciles against it. Tests run the runner against a stubbed API, without a server
+  (`config :conductor, Conductor.OpenCode, server: false`).
   """
   def workers_spec do
-    children = [
-      Conductor.Runner,
-      {Task.Supervisor, name: Conductor.Jobs},
-      Conductor.Coordinator,
-      Conductor.Poller
-    ]
+    children =
+      opencode_children() ++
+        [
+          {Task.Supervisor, name: Conductor.Jobs},
+          Conductor.Coordinator,
+          Conductor.Poller
+        ]
 
     %{
       id: Conductor.Workers,
@@ -38,6 +41,11 @@ defmodule Conductor.Application do
            [strategy: :rest_for_one, max_restarts: 20, max_seconds: 60, name: Conductor.Workers]
          ]}
     }
+  end
+
+  defp opencode_children do
+    server? = Keyword.get(Application.get_env(:conductor, Conductor.OpenCode, []), :server, true)
+    if(server?, do: [Conductor.OpenCode.Server], else: []) ++ [Conductor.OpenCode.Runner]
   end
 
   defp workers do

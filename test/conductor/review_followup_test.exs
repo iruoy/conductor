@@ -1,7 +1,8 @@
 defmodule Conductor.ReviewFollowupTest do
   use Conductor.DataCase, async: false
   import Conductor.Fixtures
-  alias Conductor.{Coordinator, Poller, Runner, Runs}
+  alias Conductor.{Coordinator, Poller, Runs}
+  alias Conductor.FakeOpenCode, as: Fake
 
   @moduletag :tmp_dir
 
@@ -28,7 +29,7 @@ defmodule Conductor.ReviewFollowupTest do
     assert Runs.active_count() == 0
     assert {:error, :already_open} = Coordinator.enqueue(project, "shop-71", snapshot("shop-71"))
 
-    assert {:ok, 4} = Coordinator.message(run.id, "Please address the review")
+    assert {:ok, id} = Coordinator.message(run.id, "Please address the review [fake:hang]")
     resumed = Runs.get_run!(run.id)
     assert resumed.status == :running
     assert resumed.workspace_path == run.workspace_path
@@ -38,9 +39,12 @@ defmodule Conductor.ReviewFollowupTest do
     assert resumed.attempt == 1
     assert Runs.active_count() == 1
     assert_receive {:github_status, "item-71", "option:In Progress"}
-    assert Enum.any?(Runs.list_events(run.id, 1), &(&1.entry == "e:4"))
 
-    assert {:ok, _} = Runner.call(%{type: "fake_settle", run_id: run.id, outcome: "completed"})
+    eventually(fn ->
+      assert Enum.any?(Runs.list_events(run.id, Fake.head(run.id)), &(&1.entry == id))
+    end)
+
+    Fake.settle(run.id, "completed")
     assert_receive {:run_updated, %{id: "shop-71-1", status: :completed}}, 5_000
     assert Runs.get_run!(run.id).pr_url == run.pr_url
     refute_receive {:github_pr_created, _}

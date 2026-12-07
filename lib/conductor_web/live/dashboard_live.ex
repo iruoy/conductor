@@ -26,6 +26,7 @@ defmodule ConductorWeb.DashboardLive do
        selected: nil,
        log_seq: 0,
        retries: %{},
+       logged: MapSet.new(),
        now: DateTime.utc_now()
      )
      |> assign(interval: interval, last_poll: last_poll)
@@ -552,21 +553,34 @@ defmodule ConductorWeb.DashboardLive do
     {:noreply, log(socket, "human?", question.text, "text-warning")}
   end
 
-  # What the agent said and which tools it called, from its answers as they come.
-  defp log_entries(socket, role, %{"type" => "update", "entries" => entries}) do
-    for %{"kind" => "pi.assistant"} = entry <- entries, reduce: socket do
+  # What the agent said and which tools it called, from its messages as they come. An assistant message is
+  # re-sent as its tool calls progress, so each message is logged once, when it is finished.
+  defp log_entries(socket, role, %{"messages" => messages}) when is_list(messages) do
+    for %{"type" => "assistant", "id" => id} = message <- messages,
+        message["finish"] not in [nil, "unknown"],
+        not MapSet.member?(socket.assigns.logged, id),
+        reduce: socket do
       socket ->
-        text = message_text(entry) |> String.trim()
-        socket = if text == "", do: socket, else: log(socket, role, truncate(text, 400), "")
+        parts = message["content"] || []
 
-        for %{"name" => name} = call <- message_calls(entry), reduce: socket do
+        text =
+          for(%{"type" => "text", "text" => text} <- parts, do: text)
+          |> Enum.join("\n")
+          |> String.trim()
+
+        socket =
+          socket
+          |> assign(logged: MapSet.put(socket.assigns.logged, id))
+          |> then(&if(text == "", do: &1, else: log(&1, role, clip(text, 400), "")))
+
+        for %{"type" => "tool", "name" => name} = call <- parts, reduce: socket do
           socket ->
-            args = call["arguments"] || %{}
+            input = get_in(call, ["state", "input"])
 
             log(
               socket,
               role,
-              "#{name} #{truncate(tool_call(name, args), 200)}",
+              "#{name} #{clip(call_summary(input), 200)}",
               "text-base-content/70"
             )
         end
@@ -575,14 +589,29 @@ defmodule ConductorWeb.DashboardLive do
 
   defp log_entries(socket, _role, _event), do: socket
 
-  # A retry is logged once, when the live state first shows it.
-  defp log_retry(socket, conversation, role, %{"live" => %{"retry" => %{"at" => at} = retry}}) do
-    if socket.assigns.retries[conversation] == at do
-      socket
-    else
-      socket
-      |> assign(retries: Map.put(socket.assigns.retries, conversation, at))
-      |> log(role, "retrying: #{retry["error"]}", "text-warning")
+  defp clip(text, max), do: String.slice(text, 0, max)
+
+  defp call_summary(%{"command" => command}) when is_binary(command), do: command
+  defp call_summary(%{"path" => path}) when is_binary(path), do: path
+  defp call_summary(%{"pattern" => pattern}) when is_binary(pattern), do: pattern
+  defp call_summary(%{"description" => description}) when is_binary(description), do: description
+  defp call_summary(input) when is_map(input) and input != %{}, do: JSON.encode!(input)
+  defp call_summary(_input), do: ""
+
+  # A retry is logged once, when its message first shows it.
+  defp log_retry(socket, conversation, role, %{"messages" => messages}) when is_list(messages) do
+    for %{"type" => "assistant", "retry" => %{"at" => at} = retry} <- messages, reduce: socket do
+      socket ->
+        if socket.assigns.retries[conversation] == at do
+          socket
+        else
+          error = retry["error"]
+          error = if is_map(error), do: error["message"], else: error
+
+          socket
+          |> assign(retries: Map.put(socket.assigns.retries, conversation, at))
+          |> log(role, "retrying: #{error}", "text-warning")
+        end
     end
   end
 

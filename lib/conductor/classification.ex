@@ -1,31 +1,48 @@
 defmodule Conductor.Classification do
-  @moduledoc "Shadow-only size audit. Never changes the prompt or routing models."
-  alias Conductor.{Prompt, Runner, Runs}
+  @moduledoc """
+  Shadow-only size audit: suggests a complexity for issues without a Size. Never changes the prompt or routing.
+
+  Suggestions come from opencode's decision models (`POST /api/experimental/generate/decisions`): one `choice`
+  question per issue without a Size, about the issue tree, answered with probabilities. It is off unless
+  `config :conductor, Conductor.Classification, model: %{"providerID" => _, "id" => _}` names a decision model
+  (`CONDUCTOR_CLASSIFIER_MODEL=provider/model`). See `docs/complexity-classifier.md`.
+  """
+  alias Conductor.{Prompt, Runs}
+  alias Conductor.OpenCode.Client
 
   @timeout 7_000
 
-  def persist(run, call \\ &Runner.call/2)
-  def persist(%{classifications: classifications}, _call) when is_map(classifications), do: :ok
+  @choices [
+    %{value: "low", description: "A small, well-understood change (Size XS or S)"},
+    %{value: "medium", description: "A moderate change touching a few places (Size M)"},
+    %{value: "high", description: "A large, risky or unclear change (Size L, XL)"}
+  ]
 
-  def persist(run, call) do
-    started = System.monotonic_time(:millisecond)
-    result = classify(call, %{type: "classify_issue", run_id: run.id, issue: run.issue_snapshot})
-    elapsed = System.monotonic_time(:millisecond) - started
+  def persist(run, decide \\ &Client.decisions/1)
+  def persist(%{classifications: classifications}, _decide) when is_map(classifications), do: :ok
+
+  def persist(run, decide) do
     snapshot = run.issue_snapshot || %{}
+    issues = [snapshot | snapshot["subtasks"] || []]
+    unsized = Enum.reject(issues, &sized?/1)
+    model = model()
+
+    started = System.monotonic_time(:millisecond)
+
+    result =
+      if unsized != [] and model,
+        do: classify(decide, model, snapshot, unsized),
+        else: {:error, :disabled}
+
+    elapsed = System.monotonic_time(:millisecond) - started
 
     classifications =
-      Map.new([snapshot | snapshot["subtasks"] || []], fn issue ->
+      Map.new(issues, fn issue ->
         key = issue["key"] || run.issue_key
-
-        entry =
-          case result do
-            {:ok, entries} when is_map(entries) -> entries[key]
-            _ -> nil
-          end
 
         value =
           cond do
-            is_binary(issue["size"]) and String.trim(issue["size"]) != "" ->
+            sized?(issue) ->
               %{
                 "status" => "explicit",
                 "complexity" => Prompt.complexity(issue),
@@ -35,15 +52,15 @@ defmodule Conductor.Classification do
                 "latency_ms" => 0
               }
 
-            valid?(entry) ->
-              entry
+            match?({:ok, %{^key => _}}, result) ->
+              {:ok, answers} = result
+              suggestion(answers[key], model, elapsed)
 
             true ->
               %{
                 "status" => "fallback",
                 "complexity" => "high",
-                "reason" =>
-                  "Classifier unavailable or invalid response; existing routing retained",
+                "reason" => fallback_reason(result),
                 "provider" => nil,
                 "model" => nil,
                 "latency_ms" => elapsed
@@ -56,21 +73,89 @@ defmodule Conductor.Classification do
     Runs.set_classifications(run, %{classifications: classifications})
   end
 
-  defp classify(call, command) do
-    call.(command, @timeout)
-  rescue
-    _ -> {:error, :classifier_failed}
-  catch
-    :exit, _ -> {:error, :classifier_unavailable}
+  defp sized?(issue), do: is_binary(issue["size"]) and String.trim(issue["size"]) != ""
+
+  defp model do
+    case Application.get_env(:conductor, __MODULE__, [])[:model] do
+      %{"providerID" => _, "id" => _} = model -> model
+      _ -> nil
+    end
   end
 
-  defp valid?(entry) when is_map(entry) do
-    entry["status"] in ~w(suggested fallback) and
-      entry["complexity"] in ~w(low medium high) and is_binary(entry["reason"]) and
-      is_number(entry["latency_ms"]) and entry["latency_ms"] >= 0 and
-      (is_nil(entry["provider"]) or is_binary(entry["provider"])) and
-      (is_nil(entry["model"]) or is_binary(entry["model"]))
+  defp classify(decide, model, snapshot, unsized) do
+    request = %{
+      model: model,
+      input: [
+        %{
+          type: "text",
+          text:
+            "A GitHub issue and its sub-issues, as JSON. Sizes are hidden for the issues you are asked about; " <>
+              "judge from the titles and descriptions, the parent and the siblings."
+        },
+        %{
+          type: "json",
+          value:
+            Map.update(snapshot, "subtasks", [], &Enum.map(&1, fn s -> Map.delete(s, "size") end))
+        }
+      ],
+      questions:
+        for issue <- unsized do
+          %{
+            type: "choice",
+            name: issue["key"],
+            instructions:
+              "How complex is implementing issue #{issue["key"]} (#{issue["summary"]})?",
+            choices: @choices
+          }
+        end
+    }
+
+    # A crash in the request must not take the caller down with the linked task.
+    task =
+      Task.async(fn ->
+        try do
+          decide.(request)
+        catch
+          _, _ -> {:error, :failed}
+        end
+      end)
+
+    case Task.yield(task, @timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, {:ok, %{"answers" => answers}}} -> {:ok, Map.new(answers, &{&1["name"], &1})}
+      {:ok, {:error, _}} -> {:error, :failed}
+      {:ok, _} -> {:error, :invalid}
+      nil -> {:error, :timeout}
+    end
   end
 
-  defp valid?(_), do: false
+  defp suggestion(%{"choice" => choice} = answer, model, elapsed)
+       when choice in ~w(low medium high) do
+    %{
+      "status" => "suggested",
+      "complexity" => choice,
+      "reason" =>
+        "Decision model chose #{choice} (confidence #{Float.round(answer["confidence"] * 1.0, 2)})",
+      "confidence" => answer["confidence"],
+      "probabilities" => answer["probabilities"],
+      "provider" => model["providerID"],
+      "model" => model["id"],
+      "latency_ms" => elapsed
+    }
+  end
+
+  defp suggestion(_answer, _model, elapsed) do
+    %{
+      "status" => "fallback",
+      "complexity" => "high",
+      "reason" => fallback_reason({:error, :invalid}),
+      "provider" => nil,
+      "model" => nil,
+      "latency_ms" => elapsed
+    }
+  end
+
+  defp fallback_reason({:error, :disabled}), do: "Classifier disabled; existing routing retained"
+
+  defp fallback_reason(_result),
+    do: "Classifier unavailable or invalid response; existing routing retained"
 end

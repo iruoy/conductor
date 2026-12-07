@@ -3,7 +3,15 @@ defmodule Conductor.ClassificationTest do
   import Conductor.Fixtures
   alias Conductor.{Classification, Runs}
 
-  test "persists suggestions once without changing Size routing or models" do
+  @model %{"providerID" => "test", "id" => "decider"}
+
+  setup do
+    previous = Application.get_env(:conductor, Classification)
+    Application.put_env(:conductor, Classification, model: @model)
+    on_exit(fn -> Application.put_env(:conductor, Classification, previous || []) end)
+  end
+
+  test "asks a decision model about unsized issues, once, without changing Size routing or models" do
     project = project_fixture()
 
     issue =
@@ -11,39 +19,51 @@ defmodule Conductor.ClassificationTest do
 
     {:ok, run} = Runs.create_run(project, "shop-1", issue)
 
-    suggestion = %{
-      "status" => "suggested",
-      "complexity" => "low",
-      "reason" => "Small edit",
-      "provider" => "test",
-      "model" => "classifier",
-      "latency_ms" => 10,
-      "usage" => %{"input" => 20}
+    answer = %{
+      "type" => "choice",
+      "name" => "#1",
+      "choice" => "low",
+      "confidence" => 0.8,
+      "probabilities" => [%{"value" => "low", "probability" => 0.8}]
     }
 
     assert {:ok, _} =
-             Classification.persist(run, fn command, timeout ->
-               assert command == %{type: "classify_issue", run_id: run.id, issue: issue}
-               assert timeout == 7_000
-               {:ok, %{"#1" => suggestion}}
+             Classification.persist(run, fn request ->
+               assert request.model == @model
+               assert [%{type: "choice", name: "#1", choices: choices}] = request.questions
+               assert Enum.map(choices, & &1.value) == ~w(low medium high)
+               assert [_, %{type: "json", value: %{"subtasks" => [child]}}] = request.input
+               refute Map.has_key?(child, "size")
+               {:ok, %{"answers" => [answer]}}
              end)
 
     saved = Runs.get_run!(run.id)
-    assert saved.classifications["#1"] == suggestion
+
+    assert %{
+             "status" => "suggested",
+             "complexity" => "low",
+             "confidence" => 0.8,
+             "provider" => "test",
+             "model" => "decider"
+           } = saved.classifications["#1"]
+
     assert saved.classifications["#2"]["status"] == "explicit"
     assert saved.classifications["#2"]["complexity"] == "low"
     assert saved.models == run.models
-    assert :ok = Classification.persist(saved, fn _, _ -> flunk("must not reclassify") end)
+    assert :ok = Classification.persist(saved, fn _ -> flunk("must not reclassify") end)
   end
 
-  test "errors, timeouts, exceptions and malformed results persist safe fallback" do
+  test "errors, crashes, malformed answers and a missing model persist safe fallback" do
     project = project_fixture()
 
     callbacks = [
-      fn _, _ -> {:error, :offline} end,
-      fn _, _ -> exit(:timeout) end,
-      fn _, _ -> raise "broken" end,
-      fn _, _ -> {:ok, %{"#1" => %{"complexity" => "low"}}} end
+      fn _ -> {:error, :offline} end,
+      fn _ -> exit(:timeout) end,
+      fn _ -> raise "broken" end,
+      fn _ ->
+        {:ok, %{"answers" => [%{"name" => "#1", "type" => "error", "reason" => "refusal"}]}}
+      end,
+      fn _ -> {:ok, %{"nope" => 1}} end
     ]
 
     for {call, index} <- Enum.with_index(callbacks) do
@@ -53,5 +73,10 @@ defmodule Conductor.ClassificationTest do
       assert saved.classifications["#1"]["status"] == "fallback"
       assert saved.classifications["#1"]["complexity"] == "high"
     end
+
+    Application.put_env(:conductor, Classification, [])
+    {:ok, run} = Runs.create_run(project, "shop-9", snapshot("shop-9"))
+    assert {:ok, _} = Classification.persist(run, fn _ -> flunk("disabled") end)
+    assert Runs.get_run!(run.id).classifications["#9"]["reason"] =~ "disabled"
   end
 end

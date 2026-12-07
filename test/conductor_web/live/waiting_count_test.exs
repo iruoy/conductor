@@ -8,7 +8,8 @@ defmodule ConductorWeb.WaitingCountTest do
 
   setup %{tmp_dir: dir} do
     project = project_fixture(%{repo: repo_fixture(%{clone_url: git_remote(dir)})})
-    settings_fixture()
+    # Paused, so the coordinator leaves the runs the tests insert as they are.
+    settings_fixture(%{max_concurrent: 0})
     stub_github()
     start_workers(dir)
     %{project: project}

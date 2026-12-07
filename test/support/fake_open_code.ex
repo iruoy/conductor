@@ -1,0 +1,375 @@
+defmodule Conductor.FakeOpenCode do
+  @moduledoc """
+  A stand-in for the opencode server in tests: a `Req.Test` stub for `Conductor.OpenCode.Client` with sessions,
+  messages, forms, inboxes and active executions, which sends `Conductor.OpenCode.Runner` the events a server
+  would stream. Messages page by opencode's cursor (`order`, `limit`, `cursor` marking the last message read).
+
+  A prompt steers its session like an agent would: `[fake:hang]` keeps it working, `[fake:ask]` opens a question
+  form (`q0`, free text) and ends once it is answered, `[fake:fail]` ends with the agent's `FAILED: could not do it`,
+  and anything else ends with `DONE`. `settle/3` ends a working run, and the state outlives a runner restart like
+  the real server's does. `start/1` takes `sessions:` and `forms:` to begin with, as a server Phoenix finds
+  running.
+  """
+  use Agent
+
+  @doc "Starts the fake under the test supervisor and routes the client to it."
+  def start(opts \\ []) do
+    Req.Test.set_req_test_to_shared()
+    ExUnit.Callbacks.start_supervised!({__MODULE__, opts})
+    Req.Test.stub(Conductor.OpenCode, &plug/1)
+    :ok
+  end
+
+  def start_link(opts) do
+    Agent.start_link(
+      fn ->
+        %{
+          sessions: Map.new(Keyword.get(opts, :sessions, []), &{&1["id"], &1}),
+          messages: %{},
+          forms: Keyword.get(opts, :forms, %{}),
+          inbox: %{},
+          active: MapSet.new(),
+          requests: [],
+          clock: 1_000,
+          decisions: Keyword.get(opts, :decisions, {:error, 500}),
+          models: Keyword.get(opts, :models, default_models())
+        }
+      end,
+      name: __MODULE__
+    )
+  end
+
+  def default_models do
+    [
+      %{
+        "id" => "faux-1",
+        "modelID" => "faux-1",
+        "providerID" => "faux",
+        "name" => "Faux 1",
+        "type" => "chat",
+        "variants" => [%{"id" => "low"}, %{"id" => "high"}]
+      },
+      %{
+        "id" => "faux-2",
+        "modelID" => "faux-2",
+        "providerID" => "faux",
+        "name" => "Faux 2",
+        "type" => "chat",
+        "variants" => []
+      }
+    ]
+  end
+
+  def get(fun), do: Agent.get(__MODULE__, fun)
+  def update(fun), do: Agent.update(__MODULE__, fun)
+
+  @doc "The bodies (query parameters for a GET) of the requests made to `method path`, oldest first."
+  def requests(method, path),
+    do: get(&for({^method, ^path, body} <- Enum.reverse(&1.requests), do: body))
+
+  @doc "The head session id of a run."
+  def head(run_id), do: "ses_cdr" <> Base.encode16(run_id, case: :lower)
+
+  def messages(session), do: get(&Map.get(&1.messages, session, []))
+  def forms(session), do: get(&Map.get(&1.forms, session, []))
+
+  @doc "Replaces a session's messages (oldest first)."
+  def put_messages(session, messages), do: update(&put_in(&1, [:messages, session], messages))
+
+  @doc "Replaces one message of a session, as a step still writing it would, and tells the runner."
+  def put_message(session, message) do
+    update(
+      &update_in(&1, [:messages, session], fn list ->
+        Enum.map(list, fn m -> if m["id"] == message["id"], do: message, else: m end)
+      end)
+    )
+
+    emit(session, "session.step.ended", %{"sessionID" => session})
+  end
+
+  def put_forms(session, forms), do: update(&put_in(&1, [:forms, session], forms))
+
+  def set_decisions(reply), do: update(&%{&1 | decisions: reply})
+
+  @doc """
+  Ends a run's head execution: `completed` with the agent's `DONE`, `failed` with an execution failure (the
+  provider gave up) that the run can resume from.
+  """
+  def settle(run_id, outcome, reason \\ "it broke")
+  def settle(run_id, "completed", _reason), do: finish(head(run_id), "All done.\n\nDONE")
+  def settle(run_id, "failed", reason), do: fail(head(run_id), reason)
+
+  @doc "Adds a child session to a run's head, as a background `subagent` call would."
+  def add_subagent(run_id, sid, title) do
+    parent = head(run_id)
+    session = get(& &1.sessions[parent])
+
+    child = %{
+      "id" => sid,
+      "parentID" => parent,
+      "title" => title,
+      "location" => session["location"],
+      "time" => %{"created" => tick()}
+    }
+
+    update(&put_in(&1.sessions[sid], child))
+    emit(parent, "session.created", %{"sessionID" => sid, "parentID" => parent, "title" => title})
+  end
+
+  @doc "Appends messages to a session and tells the runner, as a step that wrote them would."
+  def append(session, messages) do
+    update(&update_in(&1, [:messages, session], fn list -> (list || []) ++ messages end))
+    emit(session, "session.step.ended", %{"sessionID" => session})
+  end
+
+  @doc "Sends the runner an event of a session, as the server's one event stream would."
+  def emit(_session, type, data) do
+    case Process.whereis(Conductor.OpenCode.Runner) do
+      nil -> :ok
+      pid -> send(pid, {:opencode_event, %{"type" => type, "data" => data}})
+    end
+
+    :ok
+  end
+
+  # ─── Script ─────────────────────────────────────────────────────────────
+
+  def user(id, text),
+    do: %{"id" => id, "type" => "user", "text" => text, "time" => %{"created" => tick()}}
+
+  def assistant(text, extra \\ %{}) do
+    Map.merge(
+      %{
+        "id" => "msg_a#{System.unique_integer([:positive])}",
+        "type" => "assistant",
+        "agent" => "conductor",
+        "model" => %{"providerID" => "faux", "id" => "faux-1"},
+        "finish" => "stop",
+        "time" => %{"created" => tick(), "completed" => tick()},
+        "content" => [%{"type" => "text", "text" => text}]
+      },
+      extra
+    )
+  end
+
+  def idle(outcome \\ "succeeded", extra \\ %{}) do
+    Map.merge(
+      %{
+        "id" => "msg_i#{System.unique_integer([:positive])}",
+        "type" => "idle",
+        "outcome" => outcome,
+        "time" => %{"created" => tick()}
+      },
+      extra
+    )
+  end
+
+  defp tick do
+    Agent.get_and_update(__MODULE__, &{&1.clock, %{&1 | clock: &1.clock + 1}})
+  end
+
+  defp start_execution(session) do
+    update(&%{&1 | active: MapSet.put(&1.active, session)})
+    emit(session, "session.execution.started", %{"sessionID" => session})
+  end
+
+  defp finish(session, text) do
+    append_quiet(session, [assistant(text), idle()])
+    update(&%{&1 | active: MapSet.delete(&1.active, session)})
+    emit(session, "session.execution.succeeded", %{"sessionID" => session})
+  end
+
+  defp fail(session, message) do
+    error = %{"type" => "provider", "message" => message}
+
+    append_quiet(session, [
+      assistant("", %{"finish" => "error", "error" => error, "content" => []}),
+      idle("failed", %{"error" => error})
+    ])
+
+    update(&%{&1 | active: MapSet.delete(&1.active, session)})
+    emit(session, "session.execution.failed", %{"sessionID" => session})
+  end
+
+  defp append_quiet(session, messages),
+    do: update(&update_in(&1, [:messages, session], fn list -> (list || []) ++ messages end))
+
+  defp script(session, %{"resume" => true}),
+    do: finish(session, "Picked up where I stopped.\n\nDONE")
+
+  defp script(session, %{"delivery" => "steer"} = body) do
+    item = inbox_item(session, body)
+    update(&update_in(&1, [:inbox, session], fn inbox -> (inbox || []) ++ [item] end))
+    emit(session, "session.inbox.enqueued", %{"sessionID" => session})
+  end
+
+  defp script(session, %{"text" => text} = body) do
+    append_quiet(session, [user(body["id"], text)])
+    start_execution(session)
+
+    cond do
+      text =~ "[fake:hang]" ->
+        emit(session, "session.step.ended", %{"sessionID" => session})
+
+      text =~ "[fake:ask]" ->
+        form = %{
+          "id" => "frm_#{System.unique_integer([:positive])}",
+          "sessionID" => session,
+          "fields" => [
+            %{"key" => "q0", "type" => "text", "title" => "Which database should I use?"}
+          ]
+        }
+
+        update(&update_in(&1, [:forms, session], fn forms -> (forms || []) ++ [form] end))
+        emit(session, "form.created", %{"sessionID" => session, "form" => form})
+
+      text =~ "[fake:fail]" ->
+        finish(session, "I tried.\n\nFAILED: could not do it")
+
+      true ->
+        finish(session, "Implemented it.\n\nDONE")
+    end
+  end
+
+  defp inbox_item(session, body),
+    do: %{
+      "id" => body["id"],
+      "sessionID" => session,
+      "type" => "user",
+      "payload" => %{"text" => body["text"]},
+      "delivery" => "steer",
+      "time" => %{"created" => tick()}
+    }
+
+  # ─── HTTP ───────────────────────────────────────────────────────────────
+
+  def plug(conn) do
+    {:ok, raw, conn} = Plug.Conn.read_body(conn)
+    body = if raw == "", do: nil, else: JSON.decode!(raw)
+    conn = Plug.Conn.fetch_query_params(conn)
+    body = if conn.method == "GET", do: conn.query_params, else: body
+    update(&%{&1 | requests: [{conn.method, conn.request_path, body} | &1.requests]})
+    respond(conn, conn.method, String.split(conn.request_path, "/", trim: true), body)
+  end
+
+  defp respond(conn, "GET", ["api", "info"], _), do: data(conn, %{"version" => "fake"})
+
+  defp respond(conn, "GET", ["api", "model"], _), do: data(conn, get(& &1.models))
+
+  defp respond(conn, "GET", ["api", "session"], _), do: data(conn, get(&Map.values(&1.sessions)))
+
+  defp respond(conn, "GET", ["api", "session", "active"], _),
+    do: data(conn, get(&Map.new(&1.active, fn sid -> {sid, %{"type" => "busy"}} end)))
+
+  defp respond(conn, "POST", ["api", "session"], body) do
+    session = Map.put(body, "time", %{"created" => tick()})
+    update(&update_in(&1.sessions, fn s -> Map.put_new(s, body["id"], session) end))
+    data(conn, get(& &1.sessions[body["id"]]))
+  end
+
+  defp respond(conn, "GET", ["api", "session", sid], _) do
+    case get(& &1.sessions[sid]) do
+      nil -> not_found(conn)
+      session -> data(conn, session)
+    end
+  end
+
+  defp respond(conn, "PATCH", ["api", "session", sid], body) do
+    update(&update_in(&1.sessions[sid], fn s -> Map.merge(s || %{}, body) end))
+    data(conn, get(& &1.sessions[sid]))
+  end
+
+  defp respond(conn, "GET", ["api", "session", sid, "message"], params) do
+    {order, after_id} =
+      case params["cursor"] do
+        nil ->
+          {params["order"] || "desc", nil}
+
+        cursor ->
+          cursor |> Base.url_decode64!() |> JSON.decode!() |> then(&{&1["order"], &1["id"]})
+      end
+
+    list = if order == "asc", do: messages(sid), else: Enum.reverse(messages(sid))
+
+    list =
+      if after_id,
+        do: list |> Enum.drop_while(&(&1["id"] != after_id)) |> Enum.drop(1),
+        else: list
+
+    page = Enum.take(list, String.to_integer(params["limit"] || "50"))
+
+    next =
+      case List.last(page) do
+        nil -> nil
+        last -> Base.url_encode64(JSON.encode!(%{"id" => last["id"], "order" => order}))
+      end
+
+    Req.Test.json(conn, %{"data" => page, "cursor" => %{"previous" => nil, "next" => next}})
+  end
+
+  defp respond(conn, "GET", ["api", "session", sid, "message", id], _) do
+    case Enum.find(messages(sid), &(&1["id"] == id)) do
+      nil -> not_found(conn)
+      message -> data(conn, message)
+    end
+  end
+
+  defp respond(conn, "GET", ["api", "session", sid, "form"], _), do: data(conn, forms(sid))
+
+  defp respond(conn, "GET", ["api", "session", sid, "inbox"], _),
+    do: data(conn, get(&Map.get(&1.inbox, sid, [])))
+
+  defp respond(conn, "POST", ["api", "session", sid, "form", form, "reply"], _) do
+    if Enum.any?(forms(sid), &(&1["id"] == form)) do
+      update(
+        &update_in(&1.forms[sid], fn forms -> Enum.reject(forms, fn f -> f["id"] == form end) end)
+      )
+
+      conn = data(conn, %{})
+      finish(sid, "Used the answer.\n\nDONE")
+      conn
+    else
+      not_found(conn)
+    end
+  end
+
+  defp respond(conn, "POST", ["api", "session", sid, "prompt"], body) do
+    conn = data(conn, Map.put(body, "sessionID", sid))
+    script(sid, body)
+    conn
+  end
+
+  defp respond(conn, "POST", ["api", "session", sid, "interrupt"], _) do
+    conn = data(conn, %{"interrupted" => true})
+
+    if get(&MapSet.member?(&1.active, sid)) do
+      append_quiet(sid, [idle("interrupted")])
+      update(&%{&1 | active: MapSet.delete(&1.active, sid)})
+      emit(sid, "session.execution.interrupted", %{"sessionID" => sid})
+    end
+
+    conn
+  end
+
+  defp respond(conn, "POST", ["api", "experimental", "generate", "decisions"], _) do
+    case get(& &1.decisions) do
+      {:ok, reply} ->
+        data(conn, reply)
+
+      {:error, status} ->
+        conn |> Plug.Conn.put_status(status) |> Req.Test.json(%{"error" => "failed"})
+    end
+  end
+
+  defp respond(conn, "GET", ["api", "shell", _shell, "output"], _),
+    do: data(conn, %{"output" => "", "cursor" => 0, "size" => 0, "truncated" => false})
+
+  defp respond(conn, "POST", ["api", "location", "reload"], _), do: data(conn, %{})
+
+  defp respond(conn, _method, _path, _body), do: not_found(conn)
+
+  defp not_found(conn),
+    do: conn |> Plug.Conn.put_status(404) |> Req.Test.json(%{"error" => "not found"})
+
+  defp data(conn, data), do: Req.Test.json(conn, %{"data" => data})
+end

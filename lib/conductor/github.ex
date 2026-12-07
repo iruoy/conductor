@@ -202,6 +202,17 @@ defmodule Conductor.GitHub do
     end
   end
 
+  @doc "Closes an issue as completed: GitHub counts a sub-issue as done once it is closed, whatever its status says."
+  def close_issue(repo, number) do
+    with {:ok, _} <-
+           request(
+             method: :patch,
+             url: "/repos/#{repo_name(repo)}/issues/#{number}",
+             json: %{state: "closed", state_reason: "completed"}
+           ),
+         do: :ok
+  end
+
   @doc "Moves an issue to the option of the project's Status field named `status`. A no-op when it is already there."
   def transition(project, number, status) do
     with {:ok, meta} <- meta(project),
@@ -227,30 +238,6 @@ defmodule Conductor.GitHub do
 
           with {:ok, _} <- graphql(@set_status_mutation, variables), do: {:ok, :transitioned}
       end
-    end
-  end
-
-  @doc """
-  What the runner's `set_issue_status` tool needs to move the issue of a run and its subtasks: the project and Status
-  field ids, the status options, and the project item of each issue number.
-  """
-  def run_context(project, snapshot) do
-    with {:ok, meta} <- meta(project) do
-      items =
-        for issue <- [snapshot | snapshot["subtasks"] || []],
-            issue["item_id"],
-            into: %{},
-            do: {to_string(issue["number"]), issue["item_id"]}
-
-      {:ok,
-       %{
-         repo: repo_name(project.repo),
-         project_id: meta.id,
-         status_field_id: meta.status_field,
-         statuses: Map.new(meta.statuses, &{&1["name"], &1["id"]}),
-         done_status: project.done_status,
-         items: items
-       }}
     end
   end
 

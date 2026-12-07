@@ -56,11 +56,10 @@ config :spark,
     "Ash.Domain": [section_order: [:resources, :policies, :authorization, :domain, :execution]]
   ]
 
-config :conductor, Conductor.Runner,
-  executable: "node",
-  # Node runs the TypeScript sources itself (type stripping); `pnpm typecheck` checks them.
-  args: [Path.expand("../runner/src/main.ts", __DIR__)],
-  cd: Path.expand("../runner", __DIR__)
+# Conductor's opencode server (`Conductor.OpenCode.Server`); runtime.exs sets its password and MCP token.
+config :conductor, Conductor.OpenCode,
+  url: "http://127.0.0.1:4096",
+  data_dir: Path.expand("../data/opencode", __DIR__)
 
 config :conductor, Conductor.Poller, interval: 60_000
 

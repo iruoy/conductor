@@ -1,7 +1,9 @@
 defmodule Conductor.CoordinatorTest do
   use Conductor.DataCase, async: false
   import Conductor.Fixtures
-  alias Conductor.{Coordinator, Runner, Runs}
+  alias Conductor.{Coordinator, Runs}
+  alias Conductor.FakeOpenCode, as: Fake
+  alias Conductor.OpenCode.Runner
 
   @moduletag :tmp_dir
 
@@ -32,8 +34,7 @@ defmodule Conductor.CoordinatorTest do
 
     await_runner_run("shop-1-1")
 
-    assert {:ok, _} =
-             Runner.call(%{type: "fake_settle", run_id: "shop-1-1", outcome: "completed"})
+    Fake.settle("shop-1-1", "completed")
 
     assert_receive {:run_updated,
                     %{
@@ -51,9 +52,9 @@ defmodule Conductor.CoordinatorTest do
     assert run.branch == "feature/4"
 
     # The run keeps the models it was started with, whatever the settings say later.
-    choice = %{"provider" => "faux", "modelId" => "faux-1"}
+    choice = %{"providerID" => "faux", "id" => "faux-1"}
     assert run.models == Map.new(~w(head low medium high), &{&1, choice})
-    settings_fixture(%{models: %{"head" => %{"provider" => "faux", "modelId" => "faux-2"}}})
+    settings_fixture(%{models: %{"head" => %{"providerID" => "faux", "id" => "faux-2"}}})
     assert Runs.get_run!("shop-4-1").models["head"] == choice
     assert git!(run.workspace_path, ["rev-parse", "--abbrev-ref", "HEAD"]) == "feature/4"
   end
@@ -66,12 +67,12 @@ defmodule Conductor.CoordinatorTest do
     {:ok, _} = Coordinator.enqueue(project, "shop-7", snapshot("shop-7", "Work [fake:hang]"))
     assert_receive {:run_updated, %{id: "shop-7-1", status: :running}}, 10_000
     await_runner_run("shop-7-1")
-    assert {:ok, _} = Runner.call(%{type: "fake_settle", run_id: "shop-7-1", outcome: "failed"})
-    assert_receive {:run_updated, %{id: "shop-7-1", status: :failed}}, 10_000
+    Fake.settle("shop-7-1", "failed")
+    assert_receive {:run_updated, %{id: "shop-7-1", status: :failed, error: "it broke"}}, 10_000
 
     failed = Runs.get_run!("shop-7-1")
     assert Runs.continuable?(failed)
-    assert {:ok, 5} = Coordinator.message("shop-7-1", "")
+    assert {:ok, "msg_" <> _} = Coordinator.message("shop-7-1", "")
     assert_receive {:run_updated, %{id: "shop-7-1", status: :running, error: nil}}, 5_000
     assert_receive {:run_updated, %{id: "shop-7-1", status: :completed}}, 10_000
 
@@ -98,7 +99,9 @@ defmodule Conductor.CoordinatorTest do
 
     assert %{status: :failed, error: "could not do it"} = Runs.get_run!("shop-8-1")
 
-    assert {:ok, 5} = Coordinator.message("shop-8-1", "The database is back; try again")
+    assert {:ok, "msg_" <> _} =
+             Coordinator.message("shop-8-1", "The database is back; try again")
+
     assert_receive {:run_updated, %{id: "shop-8-1", status: :completed}}, 10_000
   end
 
@@ -108,7 +111,7 @@ defmodule Conductor.CoordinatorTest do
     refute Runs.continuable?(never_ran)
     assert {:error, :not_continuable} = Coordinator.message(never_ran.id, "")
 
-    models = %{"head" => %{"provider" => "faux", "modelId" => "faux-1"}}
+    models = %{"head" => %{"providerID" => "faux", "id" => "faux-1"}}
     ran = run_fixture(project, "shop-10", %{status: :running, models: models})
     {:ok, older} = Runs.fail(ran)
     assert Runs.continuable?(older)
@@ -122,11 +125,14 @@ defmodule Conductor.CoordinatorTest do
     start_workers(dir)
     {:ok, _} = Coordinator.enqueue(project, "shop-6", snapshot("shop-6", "Ask [fake:ask]"))
     assert_receive {:run_updated, %{id: "shop-6-1", status: :waiting_for_input}}, 10_000
-    assert [%{qid: "q1", text: "Which way?"}] = Runs.list_questions("shop-6-1")
 
-    assert {:ok, _} = Coordinator.answer("shop-6-1", "q1", "left")
+    assert [%{qid: qid, text: "Which database should I use?", form: %{}}] =
+             Runs.list_questions("shop-6-1")
+
+    assert {:error, :form_reply_expected} = Coordinator.answer("shop-6-1", qid, "Postgres")
+    assert {:ok, _} = Coordinator.answer("shop-6-1", qid, %{"q0" => "Postgres"})
     assert_receive {:run_updated, %{id: "shop-6-1", status: :completed}}, 5_000
-    assert [%{answer: "left"}] = Runs.list_questions("shop-6-1")
+    assert [%{answer: "Which database should I use?: Postgres"}] = Runs.list_questions("shop-6-1")
   end
 
   test "only failed runs can be retried", %{project: project} do
@@ -177,48 +183,58 @@ defmodule Conductor.CoordinatorTest do
 
     assert :sys.get_state(coordinator).jobs == %{}
 
-    # The fake keeps no state, so the restarted runner does not know the run.
-    assert {:error, :runner_exited} = Runner.call(%{type: "crash"})
+    # The opencode server keeps the run, so the restarted runner finds it again.
+    runner = Process.whereis(Runner)
+    ref = Process.monitor(runner)
+    Process.exit(runner, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^runner, :killed}
 
     eventually(fn ->
       assert Process.whereis(Coordinator) not in [nil, coordinator]
-
-      assert {:ok, %{"runs" => [%{"run_id" => "shop-8-1", "status" => "running"}]}} =
-               Runner.call(%{type: "sync"})
+      assert %{"shop-8-1" => %{status: :running}} = Runner.runs()
     end)
 
     assert Runs.get_run!("shop-8-1").status == :running
   end
 
+  defp head_session(run, meta) do
+    %{
+      "id" => Fake.head(run.id),
+      "location" => %{"directory" => "/work"},
+      "metadata" => %{"conductor" => Map.merge(%{"run_id" => run.id, "models" => %{}}, meta)}
+    }
+  end
+
   test "hands off a run that settled while Phoenix was down", %{tmp_dir: dir, project: project} do
-    state = Path.join(dir, "runner-state.json")
     run = run_fixture(project, "shop-9", %{status: :running, branch: "feature/9"})
     settled = %{"outcome" => "completed", "summary" => "Done.\nDONE", "error" => nil}
 
-    File.write!(
-      state,
-      JSON.encode!(%{run.id => %{"status" => "settled", "settled" => settled, "questions" => []}})
-    )
+    session =
+      head_session(run, %{"status" => "settled", "settled" => settled, "questions" => %{}})
 
-    start_workers(dir, [{"FAKE_RUNNER_STATE", state}])
+    start_workers(dir, sessions: [session])
 
     assert_receive {:run_updated, %{id: "shop-9-1", status: :completed, summary: "Done.\nDONE"}},
                    10_000
   end
 
   test "picks up a run waiting for input after a restart", %{tmp_dir: dir, project: project} do
-    state = Path.join(dir, "runner-state.json")
     run = run_fixture(project, "shop-10", %{status: :running})
-    questions = [%{"qid" => "q7", "text" => "Sure?", "answered" => false}]
+    form = %{"id" => "frm_7", "fields" => [%{"key" => "q0", "title" => "Sure?"}]}
 
-    File.write!(
-      state,
-      JSON.encode!(%{run.id => %{"status" => "waiting_for_input", "questions" => questions}})
-    )
+    question = %{
+      "text" => "Sure?",
+      "answered" => false,
+      "form" => form,
+      "session" => Fake.head(run.id)
+    }
 
-    start_workers(dir, [{"FAKE_RUNNER_STATE", state}])
+    session =
+      head_session(run, %{"status" => "waiting_for_input", "questions" => %{"frm_7" => question}})
+
+    start_workers(dir, sessions: [session], forms: %{session["id"] => [form]})
     assert_receive {:run_updated, %{id: "shop-10-1", status: :waiting_for_input}}, 10_000
-    assert [%{qid: "q7", answered_at: nil}] = Runs.list_questions(run.id)
+    assert [%{qid: "frm_7", answered_at: nil, form: ^form}] = Runs.list_questions(run.id)
   end
 
   test "duplicate settlements and late job failures leave runs unchanged", %{project: project} do
@@ -231,14 +247,7 @@ defmodule Conductor.CoordinatorTest do
           error: "original"
         })
 
-      event =
-        {:runner,
-         %{
-           "type" => "run_settled",
-           "run_id" => run.id,
-           "outcome" => "completed",
-           "error" => "late"
-         }}
+      event = {:run_settled, run.id, %{outcome: "completed", error: "late", summary: ""}}
 
       assert {:noreply, ^state} = Coordinator.handle_info(event, state)
       assert {:noreply, ^state} = Coordinator.handle_info(event, state)

@@ -1,0 +1,964 @@
+defmodule Conductor.OpenCode.Runner do
+  @moduledoc """
+  Runs Conductor's runs as opencode sessions, and reports what they do to `Conductor.Runs` and the Coordinator.
+
+  A run is one head session (agent `conductor`, on the run's head model) and the child sessions its `subagent`
+  calls create on the run's own subagents (see `Conductor.OpenCode.Server`). The session ids are the run's to choose
+  (`ses_cdr<hex of run id>`), and so are the ids of the messages it sends, which makes starting a run and sending a
+  prompt idempotent. What the runner must remember of a run (status, verdict, questions, models) is kept in the head
+  session's metadata on the opencode server, so a restart finds it again.
+
+  ## What it reports
+
+  - Each conversation's feed through `Conductor.Runs.record_feed/4`: a `snapshot` once (all messages and the live
+    state), then `update`s with the messages that are new or changed and the live state. The live state is
+    `%{"busy" => bool, "streaming" => %{"message" => id, "text" => _, "reasoning" => _} | nil,
+    "output" => %{call id => output of a running shell command}, "inbox" => [queued input]}`. Running tool calls,
+    retries and compactions are in the messages themselves.
+  - Questions through `Conductor.Runs.upsert_question/4`, and whether the run runs or waits through
+    `Conductor.Runs.set_run_state/2`.
+  - `{:run_settled, run_id, %{outcome: _, summary: _, error: _}}` to the Coordinator.
+
+  ## Reading the server
+
+  One event stream (`/api/event`) carries every session's events, whatever their location. Events only tell the
+  runner when to look: it then reads a session's messages after the last one it read (opencode's message cursor),
+  plus the ones still being written, by id, until they complete. The stream does not replay what it missed, so on
+  reconnecting the runner reads every open run again.
+
+  ## Lifecycle
+
+  The head ends a turn also while its subagents work in the background (they wake it when they finish), so a run
+  settles only when the head's execution ended and no session of the run is active. Its last answer then decides:
+  `DONE` completes it, `FAILED: reason` fails it, and anything else becomes a question of the runner's own
+  (`end:<message id>`), whose answer is a new prompt.
+
+  Questions are opencode forms: the agent's `question` tool opens one and waits for the reply. When the server
+  restarts, it marks running tool calls aborted and leaves sessions idle; the runner resumes them, drops forms
+  that went with the old process (the agent asks again), and the Coordinator's `runs/0` sync withdraws those.
+  """
+  use GenServer
+  require Logger
+
+  alias Conductor.OpenCode.{Client, Feed, Server}
+  alias Conductor.Runs
+
+  @live_interval 200
+  @shell_interval 1_000
+  @output_max 16_000
+
+  def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @doc "Starts a run in `cwd` with `prompt`, on `models` (`%{\"head\" => ref, \"low\" => ref, ...}`). Idempotent."
+  def start_run(run_id, cwd, prompt, models),
+    do: call({:start_run, run_id, cwd, prompt, models})
+
+  @doc "Answers a question: a form reply (`%{field key => value}`), or text for a question without a form."
+  def answer(run_id, qid, answer), do: call({:answer, run_id, qid, answer})
+
+  @doc "Tells the head agent something while it works; it reads it after its running tools. Returns the message id."
+  def message(run_id, text), do: call({:message, run_id, text})
+
+  @doc """
+  Starts another turn of a settled run in its own sessions: with `text` as review feedback or instructions, or
+  with `\"\"` to resume a run that failed where it stopped.
+  """
+  def resume(run_id, text), do: call({:resume, run_id, text})
+
+  def abort(run_id), do: call({:abort, run_id})
+
+  @doc """
+  The runs the server has, for the Coordinator to reconcile with:
+  `%{run_id => %{status: :running | :waiting_for_input | :settled, settled: map | nil, questions: [...]}}`, each
+  question `%{qid, text, form, answered}`.
+  """
+  def runs, do: call(:runs)
+
+  @doc """
+  The chat models opencode can use, as `%{"providerID", "id", "name", "variants" => [variant id]}`, by provider
+  and name. Variants are a model's reasoning settings (`low`, `high`, ...), chosen per role in the settings.
+  """
+  def models, do: models(15)
+
+  # opencode loads its model catalog in the background after it starts: an empty list is retried for a few seconds.
+  defp models(tries) do
+    case Client.models(Server.data_dir()) do
+      {:ok, []} when tries > 1 ->
+        Process.sleep(200)
+        models(tries - 1)
+
+      {:ok, models} ->
+        {:ok,
+         models
+         |> Enum.filter(&(&1["type"] in [nil, "chat"] and &1["enabled"] != false))
+         |> Enum.map(fn model ->
+           %{
+             # A model reference names the catalog entry (`id`); `modelID` is what the provider's API calls it,
+             # which entries such as a model's fast tier share.
+             "providerID" => model["providerID"],
+             "id" => model["id"],
+             "name" => model["name"] || model["id"],
+             "variants" => Enum.map(model["variants"] || [], & &1["id"])
+           }
+         end)
+         |> Enum.sort_by(&{&1["providerID"], &1["name"]})}
+
+      error ->
+        error
+    end
+  end
+
+  @doc "The run a session (head or subagent) belongs to, or `nil`."
+  def run_of_session(nil), do: nil
+
+  def run_of_session(session) do
+    case call({:run_of_session, session}) do
+      {:error, _} -> nil
+      run_id -> run_id
+    end
+  end
+
+  defp call(message) do
+    GenServer.call(__MODULE__, message, 60_000)
+  catch
+    :exit, {reason, _} -> {:error, {:runner_unavailable, reason}}
+  end
+
+  # ─── State ───────────────────────────────────────────────────────────────
+  #
+  # runs:     run_id => %{head, cwd, models, status, settled, aborted, questions: %{qid => question}, sessions}
+  # sessions: session id => %{run_id, role, sent: %{message id => hash}, cursor, open, attached, live, shells}
+  #           (`cursor`: opencode's cursor after the last message read; `open`: ids of messages that may still change)
+  # stream:   pid of the event stream, every session's events
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+
+    state = %{
+      runs: %{},
+      sessions: %{},
+      stream: nil,
+      timers: %{},
+      forward_to: Keyword.get(opts, :forward_to)
+    }
+
+    {:ok, state, {:continue, :recover}}
+  end
+
+  @impl true
+  def handle_continue(:recover, state), do: {:noreply, state |> ensure_stream() |> recover()}
+
+  @impl true
+  def handle_call(request, _from, state) do
+    {reply, state} = request(request, state)
+    {:reply, reply, state}
+  rescue
+    error ->
+      Logger.error(
+        "opencode runner #{inspect(request, limit: 3)}: #{Exception.format(:error, error, __STACKTRACE__)}"
+      )
+
+      {:reply, {:error, Exception.message(error)}, state}
+  end
+
+  # ─── Requests ────────────────────────────────────────────────────────────
+
+  defp request({:run_of_session, session}, state),
+    do: {get_in(state.sessions, [session, :run_id]), state}
+
+  defp request(:runs, state) do
+    runs =
+      Map.new(state.runs, fn {run_id, run} ->
+        questions =
+          for {qid, q} <- run.questions,
+              do: %{qid: qid, text: q["text"], form: q["form"], answered: q["answered"]}
+
+        {run_id, %{status: run.status, settled: run.settled, questions: questions}}
+      end)
+
+    {runs, state}
+  end
+
+  defp request({:start_run, run_id, cwd, prompt, models}, state) do
+    case state.runs[run_id] do
+      %{} = run -> {{:ok, run.status}, state}
+      nil -> start_run(run_id, cwd, prompt, models, state)
+    end
+  end
+
+  defp request({:answer, run_id, qid, answer}, state) do
+    with {:ok, run} <- open_run(state, run_id),
+         %{} = question <- run.questions[qid] || {:error, :unknown_question},
+         true <- !question["answered"] || {:error, :already_answered},
+         :ok <- deliver_answer(run, qid, question, answer) do
+      run = put_in(run.questions[qid]["answered"], true)
+      open? = Enum.any?(run.questions, fn {_, q} -> !q["answered"] end)
+      run = if open?, do: run, else: %{run | status: :running}
+      state = save(state, run_id, run)
+      if run.status == :running, do: Runs.set_run_state(run_id, :running)
+      {:ok, state}
+    else
+      {:error, _} = error -> {error, state}
+    end
+  end
+
+  defp request({:message, run_id, text}, state) do
+    id = new_message_id()
+
+    with {:ok, run} <- open_run(state, run_id),
+         true <- run.status == :running || {:error, :not_running},
+         {:ok, _} <- Client.prompt(run.head, %{id: id, text: text, delivery: "steer"}) do
+      {{:ok, id}, state}
+    else
+      {:error, _} = error -> {error, state}
+    end
+  end
+
+  defp request({:resume, run_id, text}, state) do
+    text = String.trim(text || "")
+    id = new_message_id()
+
+    with %{} = run <- state.runs[run_id] || {:error, :unknown_run},
+         true <- run.status == :settled || {:error, :not_settled},
+         {:ok, prompt} <- resume_prompt(run, id, text),
+         :ok <- Server.put_run(run_id, run.models),
+         {:ok, _} <- Client.prompt(run.head, prompt) do
+      run = %{run | status: :running, settled: nil, aborted: false}
+      state = save(state, run_id, run)
+      Runs.set_run_state(run_id, :running)
+      {{:ok, id}, state}
+    else
+      {:error, _} = error -> {error, state}
+    end
+  end
+
+  defp request({:abort, run_id}, state) do
+    case state.runs[run_id] do
+      nil ->
+        {{:error, :unknown_run}, state}
+
+      %{status: :settled} ->
+        {:ok, state}
+
+      run ->
+        state = save(state, run_id, %{run | aborted: true})
+        for session <- run.sessions, do: Client.interrupt(session)
+        {:ok, settle(state, run_id, failed("aborted"))}
+    end
+  end
+
+  defp open_run(state, run_id) do
+    case state.runs[run_id] do
+      nil -> {:error, :unknown_run}
+      %{status: :settled} -> {:error, :settled}
+      run -> {:ok, run}
+    end
+  end
+
+  defp start_run(run_id, cwd, prompt, models, state) do
+    head = session_id(run_id)
+
+    run = %{
+      head: head,
+      cwd: cwd,
+      models: models,
+      status: :running,
+      settled: nil,
+      aborted: false,
+      questions: %{},
+      sessions: [head]
+    }
+
+    attrs = %{
+      id: head,
+      location: %{directory: cwd},
+      agent: "conductor",
+      model: models["head"],
+      metadata: %{"conductor" => metadata(run_id, run)}
+    }
+
+    with :ok <- Server.put_run(run_id, models),
+         {:ok, _} <- Client.create_session(attrs),
+         {:ok, _} <- Client.prompt(head, %{id: "msg_start" <> hex(run_id), text: prompt}) do
+      state = state |> put_run(run_id, run) |> track_session(head, run_id, "head")
+      Runs.set_run_state(run_id, :running)
+      {{:ok, :running}, refresh(state, head)}
+    else
+      {:error, _} = error -> {error, state}
+    end
+  end
+
+  # An empty resume goes on from where a failed run stopped; a run the agent ended needs to be told what next.
+  defp resume_prompt(run, id, "") do
+    with {:ok, messages} <- Client.messages(run.head) do
+      case Feed.outcome(messages) do
+        :succeeded -> {:error, "The agent had finished; tell it how to go on."}
+        _ -> {:ok, %{id: id, text: "", resume: true}}
+      end
+    end
+  end
+
+  defp resume_prompt(_run, id, text), do: {:ok, %{id: id, text: text}}
+
+  # A form is answered where it waits. One that went away meanwhile reaches the agent as a message instead.
+  defp deliver_answer(
+         run,
+         qid,
+         %{"form" => %{"id" => form}, "session" => session} = question,
+         reply
+       )
+       when is_map(reply) do
+    with {:ok, forms} <- Client.forms(session),
+         true <- Enum.any?(forms, &(&1["id"] == form)) do
+      with {:ok, _} <- Client.reply_form(session, form, reply), do: :ok
+    else
+      _gone ->
+        answer_by_message(
+          session || run.head,
+          qid,
+          question,
+          Feed.reply_text(question["form"], reply)
+        )
+    end
+  end
+
+  defp deliver_answer(_run, _qid, %{"form" => %{}}, _text), do: {:error, :form_reply_expected}
+
+  defp deliver_answer(run, qid, question, text) when is_binary(text),
+    do: answer_by_message(question["session"] || run.head, qid, question, text)
+
+  defp deliver_answer(_run, _qid, _question, _answer), do: {:error, :text_answer_expected}
+
+  defp answer_by_message(session, qid, question, text) do
+    content =
+      "A human answered your question.\n\nQuestion: #{question["text"]}\n\nAnswer: #{text}"
+
+    case Client.prompt(session, %{id: "msg_answer" <> hex(qid), text: content}) do
+      {:ok, _} -> :ok
+      error -> error
+    end
+  end
+
+  # ─── Events ──────────────────────────────────────────────────────────────
+
+  @impl true
+  def handle_info({:opencode_event, event}, state) do
+    {:noreply, handle_event(event, state)}
+  rescue
+    error ->
+      Logger.error(
+        "opencode event #{event["type"]}: #{Exception.format(:error, error, __STACKTRACE__)}"
+      )
+
+      {:noreply, state}
+  end
+
+  def handle_info({:flush_live, session}, state) do
+    state = %{state | timers: Map.delete(state.timers, {:live, session})}
+
+    case state.sessions[session] do
+      %{attached: true} = s -> feed(s, session, %{"type" => "update", "live" => s.live})
+      _ -> :ok
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:poll_shells, session}, state) do
+    state = %{state | timers: Map.delete(state.timers, {:shells, session})}
+    {:noreply, poll_shells(state, session)}
+  end
+
+  # The event stream ended (the server restarted, or the connection dropped): reconnect and catch up from the API,
+  # since the stream does not replay what was missed.
+  def handle_info({:EXIT, pid, reason}, %{stream: pid} = state) do
+    Logger.warning("opencode event stream ended: #{inspect(reason)}")
+    Process.send_after(self(), :reconnect, 1_000)
+    {:noreply, %{state | stream: nil}}
+  end
+
+  def handle_info(:reconnect, state) do
+    state = ensure_stream(state)
+
+    state =
+      Enum.reduce(state.runs, state, fn
+        {_run_id, %{status: :settled}}, state ->
+          state
+
+        {run_id, run}, state ->
+          run.sessions
+          |> Enum.reduce(state, &(&2 |> refresh(&1) |> collect_forms(&1)))
+          |> evaluate(run_id)
+      end)
+
+    {:noreply, state}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  defp handle_event(%{"type" => "session.created", "data" => data}, state) do
+    with parent when is_binary(parent) <- data["parentID"],
+         %{run_id: run_id} <- state.sessions[parent],
+         sid = data["sessionID"],
+         nil <- state.sessions[sid] do
+      run = state.runs[run_id]
+
+      state
+      |> put_run(run_id, %{run | sessions: run.sessions ++ [sid]})
+      |> track_session(sid, run_id, "sub:" <> (data["title"] || data["agent"] || sid))
+      |> refresh(sid)
+    else
+      _ -> state
+    end
+  end
+
+  defp handle_event(%{"type" => "session.text.delta", "data" => data}, state),
+    do:
+      live(
+        state,
+        data["sessionID"],
+        &stream(&1, data["assistantMessageID"], "text", data["delta"])
+      )
+
+  defp handle_event(%{"type" => "session.reasoning.delta", "data" => data}, state),
+    do:
+      live(
+        state,
+        data["sessionID"],
+        &stream(&1, data["assistantMessageID"], "reasoning", data["delta"])
+      )
+
+  # A call shows as running in its message; a shell command's output comes from the shell while it runs.
+  defp handle_event(%{"type" => "session.tool.called", "data" => data}, state),
+    do: refresh(state, data["sessionID"])
+
+  defp handle_event(%{"type" => "session.tool.progress", "data" => data}, state) do
+    case get_in(data, ["metadata", "shellID"]) do
+      shell when is_binary(shell) -> watch_shell(state, data["sessionID"], data["id"], shell)
+      _ -> state
+    end
+  end
+
+  defp handle_event(%{"type" => type, "data" => data}, state)
+       when type in ~w(session.tool.success session.tool.failed) do
+    sid = data["sessionID"]
+
+    state
+    |> update_session(sid, &%{&1 | shells: Map.delete(&1.shells, data["id"])})
+    |> live(sid, &%{&1 | "output" => Map.delete(&1["output"], data["id"])})
+    |> refresh(sid)
+  end
+
+  defp handle_event(%{"type" => "session.execution.started", "data" => data}, state),
+    do: live(state, data["sessionID"], &%{&1 | "busy" => true})
+
+  defp handle_event(%{"type" => type, "data" => data}, state)
+       when type in ~w(session.step.ended session.step.failed session.retry.scheduled
+                       session.compaction.started session.compaction.ended session.compaction.failed) do
+    state
+    |> live(data["sessionID"], &%{&1 | "streaming" => nil})
+    |> refresh(data["sessionID"])
+  end
+
+  defp handle_event(%{"type" => type, "data" => data}, state)
+       when type in ~w(session.execution.succeeded session.execution.failed session.execution.interrupted) do
+    sid = data["sessionID"]
+
+    state =
+      state
+      |> live(sid, &%{&1 | "busy" => false, "streaming" => nil, "output" => %{}})
+      |> refresh(sid)
+
+    case state.sessions[sid] do
+      %{role: "head", run_id: run_id} -> evaluate(state, run_id)
+      _ -> state
+    end
+  end
+
+  defp handle_event(%{"type" => type, "data" => data}, state)
+       when type in ~w(session.inbox.enqueued session.inbox.delivered session.inbox.cancelled) do
+    sid = data["sessionID"]
+
+    inbox =
+      case Client.inbox(sid) do
+        {:ok, items} -> items
+        _ -> []
+      end
+
+    state |> live(sid, &%{&1 | "inbox" => inbox}) |> refresh(sid)
+  end
+
+  defp handle_event(%{"type" => "form.created", "data" => data}, state) do
+    case data["sessionID"] || get_in(data, ["form", "sessionID"]) do
+      nil -> state
+      sid -> collect_forms(state, sid)
+    end
+  end
+
+  defp handle_event(_event, state), do: state
+
+  # Opens a question for every form of the session the run does not know yet.
+  defp collect_forms(state, sid) do
+    with %{run_id: run_id} <- state.sessions[sid],
+         {:ok, forms} <- Client.forms(sid) do
+      Enum.reduce(forms, state, fn form, state ->
+        run = state.runs[run_id]
+        qid = form["id"]
+
+        if Map.has_key?(run.questions, qid) or run.status == :settled do
+          state
+        else
+          text = Feed.form_text(form)
+          question = %{"text" => text, "answered" => false, "form" => form, "session" => sid}
+
+          run = %{
+            run
+            | status: :waiting_for_input,
+              questions: Map.put(run.questions, qid, question)
+          }
+
+          state = save(state, run_id, run)
+          Runs.upsert_question(run_id, qid, text, form)
+          Runs.set_run_state(run_id, :waiting_for_input)
+          state
+        end
+      end)
+    else
+      _ -> state
+    end
+  end
+
+  # ─── Run lifecycle ───────────────────────────────────────────────────────
+
+  defp evaluate(state, run_id) do
+    run = state.runs[run_id]
+
+    cond do
+      run == nil or run.status == :settled -> state
+      run.aborted -> settle(state, run_id, failed("aborted"))
+      Enum.any?(run.questions, fn {_, q} -> !q["answered"] end) -> state
+      any_active?(run) -> state
+      true -> decide(state, run_id)
+    end
+  end
+
+  defp any_active?(run) do
+    case Client.active_sessions() do
+      {:ok, active} when is_map(active) -> Enum.any?(run.sessions, &Map.has_key?(active, &1))
+      _ -> false
+    end
+  end
+
+  defp decide(state, run_id) do
+    run = state.runs[run_id]
+
+    case Client.messages(run.head) do
+      {:ok, messages} ->
+        case Feed.outcome(messages) do
+          :unknown ->
+            state
+
+          {:failed, reason} ->
+            settle(state, run_id, failed(reason))
+
+          :interrupted ->
+            settle(state, run_id, failed("interrupted"))
+
+          :succeeded ->
+            text = Feed.last_answer(messages) || ""
+
+            case Feed.parse_verdict(text) do
+              %{outcome: outcome, error: error} ->
+                settle(state, run_id, %{outcome: outcome, error: error, summary: text})
+
+              nil ->
+                end_question(state, run_id, Feed.last_answer_id(messages), text)
+            end
+        end
+
+      {:error, reason} ->
+        Logger.warning("opencode runner: cannot read #{run_id}: #{inspect(reason)}")
+        state
+    end
+  end
+
+  defp end_question(state, run_id, message_id, text) do
+    qid = "end:" <> (message_id || "none")
+    run = state.runs[run_id]
+
+    if Map.has_key?(run.questions, qid) do
+      state
+    else
+      question_text = "The agent stopped without DONE or FAILED. Its last message:\n\n#{text}"
+      question = %{"text" => question_text, "answered" => false, "session" => run.head}
+      run = %{run | status: :waiting_for_input, questions: Map.put(run.questions, qid, question)}
+      state = save(state, run_id, run)
+      Runs.upsert_question(run_id, qid, question_text)
+      Runs.set_run_state(run_id, :waiting_for_input)
+      state
+    end
+  end
+
+  defp settle(state, run_id, settled) do
+    run = %{state.runs[run_id] | status: :settled, settled: settled}
+    state = save(state, run_id, run)
+    Server.drop_run(run_id)
+    notify(state, {:run_settled, run_id, settled})
+    state
+  end
+
+  defp failed(reason), do: %{outcome: "failed", summary: "", error: reason}
+
+  defp notify(state, message) do
+    case state.forward_to || Process.whereis(Conductor.Coordinator) do
+      nil -> :ok
+      dest -> send(dest, message)
+    end
+  end
+
+  # ─── Recovery ────────────────────────────────────────────────────────────
+
+  # Finds the runs on the server again. A session the server was running when it stopped does nothing until told
+  # to resume, so every interrupted session of an open run is resumed; forms that went with the old process are
+  # dropped (the agent asks again).
+  defp recover(state) do
+    case Client.list_sessions(limit: 500) do
+      {:ok, sessions} ->
+        heads =
+          for s <- sessions, is_nil(s["parentID"]), get_in(s, ["metadata", "conductor"]), do: s
+
+        heads
+        |> Enum.reduce(state, &recover_head(&2, &1, sessions))
+        |> then(fn state ->
+          Enum.reduce(state.runs, state, fn {run_id, run}, state ->
+            recover_run(state, run_id, run)
+          end)
+        end)
+
+      {:error, reason} ->
+        Logger.error("opencode runner could not list sessions: #{inspect(reason)}")
+        state
+    end
+  end
+
+  defp recover_head(state, session, sessions) do
+    meta = session["metadata"]["conductor"]
+    run_id = meta["run_id"]
+
+    children =
+      sessions
+      |> Enum.filter(&(&1["parentID"] == session["id"]))
+      |> Enum.sort_by(&get_in(&1, ["time", "created"]))
+
+    run = %{
+      head: session["id"],
+      cwd: get_in(session, ["location", "directory"]),
+      models: meta["models"] || %{},
+      status: status_atom(meta["status"]),
+      settled: atomize_settled(meta["settled"]),
+      aborted: meta["aborted"] || false,
+      questions: meta["questions"] || %{},
+      sessions: [session["id"] | Enum.map(children, & &1["id"])]
+    }
+
+    state = state |> put_run(run_id, run) |> track_session(run.head, run_id, "head")
+
+    Enum.reduce(children, state, fn child, state ->
+      track_session(state, child["id"], run_id, "sub:" <> (child["title"] || child["id"]))
+    end)
+  end
+
+  defp recover_run(state, _run_id, %{status: :settled}), do: state
+
+  defp recover_run(state, run_id, run) do
+    Server.put_run(run_id, run.models)
+    state = Enum.reduce(run.sessions, state, &refresh(&2, &1))
+    state = drop_gone_forms(state, run_id)
+
+    active =
+      case Client.active_sessions() do
+        {:ok, active} when is_map(active) -> active
+        _ -> %{}
+      end
+
+    for session <- run.sessions, not Map.has_key?(active, session) do
+      with {:ok, messages} <- Client.messages(session),
+           true <- Feed.interrupted?(messages) do
+        Logger.info("opencode runner: resuming #{run_id} session #{session}")
+        Client.prompt(session, %{id: new_message_id(), text: "", resume: true})
+      end
+    end
+
+    state = Enum.reduce(run.sessions, state, &collect_forms(&2, &1))
+    evaluate(state, run_id)
+  end
+
+  defp drop_gone_forms(state, run_id) do
+    run = state.runs[run_id]
+
+    open =
+      run.sessions
+      |> Enum.flat_map(fn sid ->
+        case Client.forms(sid) do
+          {:ok, forms} -> Enum.map(forms, & &1["id"])
+          _ -> []
+        end
+      end)
+      |> MapSet.new()
+
+    questions =
+      Map.reject(run.questions, fn {qid, q} ->
+        is_map(q["form"]) and not q["answered"] and not MapSet.member?(open, qid)
+      end)
+
+    if questions == run.questions do
+      state
+    else
+      open? = Enum.any?(questions, fn {_, q} -> !q["answered"] end)
+      status = if run.status == :waiting_for_input and not open?, do: :running, else: run.status
+      save(state, run_id, %{run | questions: questions, status: status})
+    end
+  end
+
+  defp status_atom("settled"), do: :settled
+  defp status_atom("waiting_for_input"), do: :waiting_for_input
+  defp status_atom(_), do: :running
+
+  defp atomize_settled(%{} = s),
+    do: %{outcome: s["outcome"], summary: s["summary"], error: s["error"]}
+
+  defp atomize_settled(_), do: nil
+
+  # ─── Feeds ───────────────────────────────────────────────────────────────
+
+  defp track_session(state, sid, run_id, role) do
+    session = %{
+      run_id: run_id,
+      role: role,
+      sent: %{},
+      cursor: nil,
+      open: [],
+      attached: false,
+      shells: %{},
+      live: %{"busy" => false, "streaming" => nil, "output" => %{}, "inbox" => []}
+    }
+
+    %{state | sessions: Map.put_new(state.sessions, sid, session)}
+  end
+
+  defp update_session(state, sid, fun) do
+    case state.sessions[sid] do
+      nil -> state
+      session -> put_in(state.sessions[sid], fun.(session))
+    end
+  end
+
+  # Reads what changed in the session and reports it: all messages with the live state the first time (a snapshot),
+  # then the new messages and the open ones that changed. Messages after the cursor are new; a message stays open
+  # (read again by id) until it completes.
+  defp refresh(state, sid) do
+    with %{} = session <- state.sessions[sid],
+         {:ok, new, cursor} <- Client.messages_after(sid, session.cursor) do
+      new_ids = MapSet.new(new, & &1["id"])
+      messages = Enum.map(reread(sid, session.open, new_ids) ++ new, &Feed.clean/1)
+      hashes = Map.new(messages, &{&1["id"], :erlang.phash2(&1)})
+      changed = Enum.reject(messages, &(session.sent[&1["id"]] == hashes[&1["id"]]))
+
+      cond do
+        not session.attached ->
+          feed(session, sid, %{
+            "type" => "snapshot",
+            "messages" => messages,
+            "live" => session.live
+          })
+
+        changed != [] ->
+          feed(session, sid, %{"type" => "update", "messages" => changed, "live" => session.live})
+
+        true ->
+          :ok
+      end
+
+      put_in(state.sessions[sid], %{
+        session
+        | sent: Map.merge(session.sent, hashes),
+          cursor: cursor,
+          open: open_ids(session.open, messages),
+          attached: true
+      })
+    else
+      _ -> state
+    end
+  end
+
+  # The open messages as they are now, but for those the new page holds already; one that is gone is dropped.
+  defp reread(sid, open, new_ids) do
+    for id <- open,
+        not MapSet.member?(new_ids, id),
+        {:ok, message} <- [Client.message(sid, id)],
+        do: message
+  end
+
+  defp open_ids(open, messages) do
+    Enum.reduce(messages, open, fn message, open ->
+      cond do
+        message["type"] == "idle" -> []
+        Feed.open?(message) -> Enum.uniq(open ++ [message["id"]])
+        true -> List.delete(open, message["id"])
+      end
+    end)
+  end
+
+  defp live(state, sid, fun) do
+    case state.sessions[sid] do
+      nil ->
+        state
+
+      session ->
+        state = put_in(state.sessions[sid].live, fun.(session.live))
+        schedule(state, {:live, sid}, {:flush_live, sid}, @live_interval)
+    end
+  end
+
+  defp stream(live, message_id, key, delta) do
+    streaming =
+      case live["streaming"] do
+        %{"message" => ^message_id} = s -> s
+        _ -> %{"message" => message_id, "text" => "", "reasoning" => ""}
+      end
+
+    %{live | "busy" => true, "streaming" => Map.update!(streaming, key, &(&1 <> (delta || "")))}
+  end
+
+  defp watch_shell(state, sid, call_id, shell) do
+    state
+    |> update_session(
+      sid,
+      &%{&1 | shells: Map.put(&1.shells, call_id, %{shell: shell, cursor: 0})}
+    )
+    |> schedule({:shells, sid}, {:poll_shells, sid}, @shell_interval)
+  end
+
+  defp poll_shells(state, sid) do
+    with %{run_id: run_id, shells: shells} when shells != %{} <- state.sessions[sid] do
+      cwd = state.runs[run_id].cwd
+
+      state =
+        Enum.reduce(shells, state, fn {call_id, %{shell: shell, cursor: cursor}}, state ->
+          case Client.shell_output(shell, cwd, cursor) do
+            {:ok, %{"output" => output, "cursor" => next}} when output != "" ->
+              state
+              |> update_session(sid, &put_in(&1.shells[call_id].cursor, next))
+              |> live(sid, fn live ->
+                previous = live["output"][call_id] || ""
+                %{live | "output" => Map.put(live["output"], call_id, tail(previous <> output))}
+              end)
+
+            _ ->
+              state
+          end
+        end)
+
+      schedule(state, {:shells, sid}, {:poll_shells, sid}, @shell_interval)
+    else
+      _ -> state
+    end
+  end
+
+  defp tail(text) when byte_size(text) > @output_max,
+    do: binary_part(text, byte_size(text) - @output_max, @output_max)
+
+  defp tail(text), do: text
+
+  defp schedule(state, key, message, after_ms) do
+    if Map.has_key?(state.timers, key) do
+      state
+    else
+      %{state | timers: Map.put(state.timers, key, Process.send_after(self(), message, after_ms))}
+    end
+  end
+
+  defp feed(session, sid, event), do: Runs.record_feed(session.run_id, sid, session.role, event)
+
+  # ─── Event streams ───────────────────────────────────────────────────────
+
+  # One stream for the whole server: opencode sends every stream every session's events, whatever its location.
+  defp ensure_stream(state) do
+    events? = Keyword.get(Application.get_env(:conductor, Conductor.OpenCode, []), :events, true)
+
+    if state.stream || not events? do
+      state
+    else
+      runner = self()
+      %{state | stream: spawn_link(fn -> stream_events(runner) end)}
+    end
+  end
+
+  defp stream_events(runner) do
+    Client.event_request()
+    |> Req.get!(
+      into: fn {:data, data}, {req, resp} ->
+        buffer = Req.Response.get_private(resp, :sse_buffer, "") <> data
+        {events, rest} = split_events(buffer)
+        for event <- events, do: send(runner, {:opencode_event, event})
+        {:cont, {req, Req.Response.put_private(resp, :sse_buffer, rest)}}
+      end
+    )
+
+    exit(:stream_closed)
+  end
+
+  @doc false
+  def split_events(buffer) do
+    {complete, [rest]} = buffer |> String.split("\n\n") |> Enum.split(-1)
+
+    events =
+      for block <- complete,
+          data =
+            for(line <- String.split(block, "\n"), String.starts_with?(line, "data:"), do: line),
+          data != [],
+          json =
+            Enum.map_join(
+              data,
+              "\n",
+              &String.trim_leading(String.replace_prefix(&1, "data:", ""))
+            ),
+          {:ok, event} <- [JSON.decode(json)],
+          do: event
+
+    {events, rest}
+  end
+
+  # ─── Helpers ─────────────────────────────────────────────────────────────
+
+  defp put_run(state, run_id, run), do: %{state | runs: Map.put(state.runs, run_id, run)}
+
+  # Keeps the run in memory and in the head session's metadata, which outlives Phoenix.
+  defp save(state, run_id, run) do
+    case Client.update_session(run.head, %{metadata: %{"conductor" => metadata(run_id, run)}}) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("opencode runner could not save #{run_id}: #{inspect(reason)}")
+    end
+
+    put_run(state, run_id, run)
+  end
+
+  defp metadata(run_id, run) do
+    %{
+      "run_id" => run_id,
+      "models" => run.models,
+      "status" => Atom.to_string(run.status),
+      "settled" => run.settled,
+      "aborted" => run.aborted,
+      "questions" => run.questions
+    }
+  end
+
+  defp session_id(run_id), do: "ses_cdr" <> hex(run_id)
+  defp hex(text), do: Base.encode16(text, case: :lower)
+  defp new_message_id, do: "msg_cdr" <> Base.encode16(:crypto.strong_rand_bytes(10), case: :lower)
+end
