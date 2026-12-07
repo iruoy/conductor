@@ -251,8 +251,7 @@ defmodule Conductor.OpenCode.Runner do
 
       run ->
         state = save(state, run_id, %{run | aborted: true})
-        for session <- run.sessions, do: Client.interrupt(session)
-        {:ok, settle(state, run_id, failed("aborted"))}
+        {:ok, finish_abort(state, run_id)}
     end
   end
 
@@ -291,7 +290,9 @@ defmodule Conductor.OpenCode.Runner do
          {:ok, _} <- Client.prompt(head, %{id: "msg_start" <> hex(run_id), text: prompt}) do
       state = state |> put_run(run_id, run) |> track_session(head, run_id, "head")
       Runs.set_run_state(run_id, :running)
-      {{:ok, :running}, refresh(state, head)}
+
+      # The session may be one a start before a restart made, which finished meanwhile: nothing else would decide it.
+      {{:ok, :running}, state |> refresh(head) |> evaluate(run_id)}
     else
       {:error, _} = error -> {error, state}
     end
@@ -398,6 +399,11 @@ defmodule Conductor.OpenCode.Runner do
       %{status: status} when status != :settled -> {:noreply, resume_interrupted(state, run_id)}
       _ -> {:noreply, state}
     end
+  end
+
+  def handle_info(:recover, state) do
+    state = %{state | timers: Map.delete(state.timers, :recover)}
+    {:noreply, recover(state)}
   end
 
   def handle_info({:evaluate, run_id}, state) do
@@ -582,9 +588,25 @@ defmodule Conductor.OpenCode.Runner do
 
     cond do
       run == nil or run.status == :settled -> state
-      run.aborted -> settle(state, run_id, failed("aborted"))
+      run.aborted -> finish_abort(state, run_id)
       Enum.any?(run.questions, fn {_, q} -> !q["answered"] end) -> state
       true -> decide_when_idle(state, run_id, run)
+    end
+  end
+
+  # An aborted run settles once every session of it is interrupted: until then an agent may still change the
+  # workspace, which a retry would share. A failed interrupt is tried again later.
+  defp finish_abort(state, run_id) do
+    failures =
+      for session <- state.runs[run_id].sessions,
+          {:error, reason} <- [Client.interrupt(session)],
+          do: {session, reason}
+
+    if failures == [] do
+      settle(state, run_id, failed("aborted"))
+    else
+      Logger.warning("opencode runner: cannot interrupt #{run_id} yet: #{inspect(failures)}")
+      schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
     end
   end
 
@@ -689,8 +711,11 @@ defmodule Conductor.OpenCode.Runner do
               started?(s),
               do: s
 
+        # A run the Coordinator started again while the listing failed is known already; its subagents are not.
         heads
+        |> Enum.reject(&Map.has_key?(state.runs, &1["metadata"]["conductor"]["run_id"]))
         |> Enum.reduce(state, &recover_head(&2, &1, sessions))
+        |> adopt_children()
         |> then(fn state ->
           Enum.reduce(state.runs, state, fn {run_id, run}, state ->
             recover_run(state, run_id, run)
@@ -699,7 +724,7 @@ defmodule Conductor.OpenCode.Runner do
 
       {:error, reason} ->
         Logger.error("opencode runner could not list sessions: #{inspect(reason)}")
-        state
+        schedule(state, :recover, :recover, @evaluate_retry)
     end
   end
 

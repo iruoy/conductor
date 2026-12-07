@@ -256,7 +256,11 @@ defmodule Conductor.FakeOpenCode do
 
   defp respond(conn, "GET", ["api", "model"], _), do: data(conn, get(& &1.models))
 
-  defp respond(conn, "GET", ["api", "session"], _), do: data(conn, get(&Map.values(&1.sessions)))
+  defp respond(conn, "GET", ["api", "session"], _) do
+    if get(&Map.get(&1, :list_fails, false)),
+      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+      else: data(conn, get(&Map.values(&1.sessions)))
+  end
 
   defp respond(conn, "GET", ["api", "session", "active"], _) do
     if get(&Map.get(&1, :active_fails, false)),
@@ -331,15 +335,9 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "POST", ["api", "session", sid, "interrupt"], _) do
-    conn = data(conn, %{"interrupted" => true})
-
-    if get(&MapSet.member?(&1.active, sid)) do
-      append_quiet(sid, [idle("interrupted")])
-      update(&%{&1 | active: MapSet.delete(&1.active, sid)})
-      emit(sid, "session.execution.interrupted", %{"sessionID" => sid})
-    end
-
-    conn
+    if get(&Map.get(&1, :interrupt_fails, false)),
+      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+      else: interrupt(conn, sid)
   end
 
   defp respond(conn, "POST", ["api", "experimental", "generate", "decisions"], _) do
@@ -388,9 +386,25 @@ defmodule Conductor.FakeOpenCode do
     Req.Test.json(conn, %{"data" => page, "cursor" => %{"previous" => nil, "next" => next}})
   end
 
+  defp interrupt(conn, sid) do
+    conn = data(conn, %{"interrupted" => true})
+
+    if get(&MapSet.member?(&1.active, sid)) do
+      append_quiet(sid, [idle("interrupted")])
+      update(&%{&1 | active: MapSet.delete(&1.active, sid)})
+      emit(sid, "session.execution.interrupted", %{"sessionID" => sid})
+    end
+
+    conn
+  end
+
+  # Like opencode, a prompt with the id of a message the session has is a no-op.
   defp prompt(conn, sid, body) do
     conn = data(conn, Map.put(body, "sessionID", sid))
-    script(sid, body)
+
+    unless body["id"] && Enum.any?(messages(sid), &(&1["id"] == body["id"])),
+      do: script(sid, body)
+
     conn
   end
 

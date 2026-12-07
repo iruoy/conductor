@@ -294,6 +294,81 @@ defmodule Conductor.OpenCode.RunnerTest do
              Fake.requests("POST", "/api/session/#{head}/prompt")
   end
 
+  test "an abort settles the run only once its sessions are interrupted", %{run: run, head: head} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    sync()
+
+    Fake.update(&Map.put(&1, :interrupt_fails, true))
+    assert :ok = Runner.abort(run_id)
+    refute_received {:run_settled, ^run_id, _}
+    assert %{status: :running} = Runner.runs()[run_id]
+
+    Fake.update(&Map.put(&1, :interrupt_fails, false))
+    assert_receive {:run_settled, ^run_id, %{outcome: "failed", error: "aborted"}}, 5_000
+    assert length(Fake.requests("POST", "/api/session/#{head}/interrupt")) >= 2
+  end
+
+  test "lists the sessions again after a restart when the listing fails", %{run: run, head: head} do
+    run_id = run.id
+
+    session = %{
+      "id" => head,
+      "location" => %{"directory" => @cwd},
+      "metadata" => %{
+        "conductor" => %{"run_id" => run_id, "status" => "running", "models" => @models}
+      }
+    }
+
+    Fake.update(&put_in(&1.sessions[head], session))
+
+    Fake.put_messages(head, [
+      Fake.user("msg_start" <> Base.encode16(run_id, case: :lower), "Implement #1"),
+      Fake.assistant("All done.\n\nDONE"),
+      Fake.idle()
+    ])
+
+    Fake.update(&Map.put(&1, :list_fails, true))
+    start_runner()
+    sync()
+    assert Runner.runs()[run_id] == nil
+
+    Fake.update(&Map.put(&1, :list_fails, false))
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
+  end
+
+  test "starting a run whose session finished before a restart decides it", %{
+    run: run,
+    head: head
+  } do
+    run_id = run.id
+
+    session = %{
+      "id" => head,
+      "location" => %{"directory" => @cwd},
+      "metadata" => %{
+        "conductor" => %{"run_id" => run_id, "status" => "running", "models" => @models}
+      }
+    }
+
+    Fake.update(&put_in(&1.sessions[head], session))
+
+    Fake.put_messages(head, [
+      Fake.user("msg_start" <> Base.encode16(run_id, case: :lower), "Implement #1"),
+      Fake.assistant("All done.\n\nDONE"),
+      Fake.idle()
+    ])
+
+    Fake.update(&Map.put(&1, :list_fails, true))
+    start_runner()
+    sync()
+
+    # The Coordinator starts the run again before the runner has listed the sessions.
+    assert {:ok, :running} = Runner.start_run(run_id, @cwd, "Implement #1", @models)
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id
