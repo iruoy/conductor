@@ -53,6 +53,26 @@ defmodule Conductor.ClassificationTest do
     assert :ok = Classification.persist(saved, fn _ -> flunk("must not reclassify") end)
   end
 
+  test "hides the parent's Size too when it asks about a subtask" do
+    issue =
+      snapshot("shop-1", "Root", %{
+        "size" => "L",
+        "subtasks" => [snapshot("shop-2", "Child")]
+      })
+
+    {:ok, run} = Runs.create_run(project_fixture(), "shop-1", issue)
+
+    assert {:ok, _} =
+             Classification.persist(run, fn request ->
+               assert [%{name: "#2"}] = request.questions
+               assert [_, %{type: "json", value: value}] = request.input
+               refute Map.has_key?(value, "size")
+               {:error, :offline}
+             end)
+
+    assert Runs.get_run!(run.id).classifications["#1"]["status"] == "explicit"
+  end
+
   test "errors, crashes, malformed answers and a missing model persist safe fallback" do
     project = project_fixture()
 
@@ -63,7 +83,12 @@ defmodule Conductor.ClassificationTest do
       fn _ ->
         {:ok, %{"answers" => [%{"name" => "#1", "type" => "error", "reason" => "refusal"}]}}
       end,
-      fn _ -> {:ok, %{"nope" => 1}} end
+      fn _ -> {:ok, %{"nope" => 1}} end,
+      # A choice without a confidence, and answers that are no list.
+      fn _ ->
+        {:ok, %{"answers" => [%{"name" => "#1", "type" => "choice", "choice" => "low"}]}}
+      end,
+      fn _ -> {:ok, %{"answers" => %{"#1" => %{"choice" => "low"}}}} end
     ]
 
     for {call, index} <- Enum.with_index(callbacks) do
