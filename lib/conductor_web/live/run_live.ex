@@ -645,36 +645,28 @@ defmodule ConductorWeb.RunLive do
         {@field["title"]}
       </legend>
       <p :if={@field["description"]} class="text-xs text-fg-secondary">{@field["description"]}</p>
-      <label
-        :for={{option, index} <- Enum.with_index(@field["options"] || [])}
-        for={"#{@id}-#{index}"}
-        class="flex cursor-pointer items-start gap-2 rounded-field px-1.5 py-1 transition-colors hover:bg-base-200"
-      >
-        <input
-          type={if(@field["type"] == "single", do: "radio", else: "checkbox")}
+      <%= for {option, index} <- Enum.with_index(@field["options"] || []) do %>
+        <.input
+          :if={@field["type"] == "single"}
+          type="radio"
           id={"#{@id}-#{index}"}
-          name={
-            if(@field["type"] == "single",
-              do: "answer[#{@field["key"]}]",
-              else: "answer[#{@field["key"]}][]"
-            )
-          }
+          name={"answer[#{@field["key"]}]"}
           value={option["label"]}
-          class={[
-            "mt-0.5",
-            if(@field["type"] == "single",
-              do: "radio radio-xs radio-primary",
-              else: "checkbox checkbox-xs checkbox-primary"
-            )
-          ]}
+          label={option["label"]}
+          description={option["description"]}
+          class="radio radio-xs radio-primary"
         />
-        <span class="min-w-0 text-[13px]">
-          <span class="block">{option["label"]}</span>
-          <span :if={option["description"]} class="block text-xs text-fg-secondary">
-            {option["description"]}
-          </span>
-        </span>
-      </label>
+        <.input
+          :if={@field["type"] == "multi"}
+          type="checkbox"
+          id={"#{@id}-#{index}"}
+          name={"answer[#{@field["key"]}][]"}
+          checked_value={option["label"]}
+          label={option["label"]}
+          description={option["description"]}
+          class="checkbox checkbox-xs checkbox-primary"
+        />
+      <% end %>
       <.input
         :if={@field["custom"]}
         id={"#{@id}-custom"}
