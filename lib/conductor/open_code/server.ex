@@ -17,7 +17,7 @@ defmodule Conductor.OpenCode.Server do
   - only the coding tools, `subagent`, `question` and Conductor's MCP tool: no codemode `execute`, no `opencode_*`
     tools (worktrees, moving a session), no automations and no image or video generation. One exception:
     `opencode_worktree_remove` asks for an `edit` permission, not its own, so no rule can take it away without
-    taking away file edits too.
+    taking away file edits too (anomalyco/opencode#61121).
 
   `put_run/2` and `drop_run/1` add and remove a run's subagents.
   """
@@ -165,7 +165,7 @@ defmodule Conductor.OpenCode.Server do
       # Unattended: nothing may wait for an approval nobody gives.
       # Codemode's `execute` tool offers opencode's own tools on top of the coding ones. Without `execute` they
       # become plain `opencode_*` tools (worktrees, moving a session), which only a permission turns off; except
-      # `opencode_worktree_remove`, which asks for `edit` and so stays.
+      # `opencode_worktree_remove`, which asks for `edit` and so stays (anomalyco/opencode#61121).
       "permissions" => [
         %{action: "*", resource: "*", effect: "allow"},
         %{action: "execute", resource: "*", effect: "deny"},
