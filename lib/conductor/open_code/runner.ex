@@ -437,6 +437,18 @@ defmodule Conductor.OpenCode.Runner do
     {:noreply, recover(state)}
   end
 
+  def handle_info({:drop_gone_forms, run_id}, state) do
+    state = %{state | timers: Map.delete(state.timers, {:gone_forms, run_id})}
+
+    case state.runs[run_id] do
+      %{status: status} when status != :settled ->
+        {:noreply, state |> drop_gone_forms(run_id) |> evaluate(run_id)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:evaluate, run_id}, state) do
     state = %{state | timers: Map.delete(state.timers, {:evaluate, run_id})}
     {:noreply, evaluate(state, run_id)}
@@ -889,9 +901,14 @@ defmodule Conductor.OpenCode.Runner do
     run = state.runs[run_id]
     listed = Enum.map(run.sessions, &Client.forms/1)
 
-    if Enum.all?(listed, &match?({:ok, forms} when is_list(forms), &1)),
-      do: drop_unlisted_forms(state, run_id, run, listed),
-      else: state
+    # A form that went with an old opencode process is never listed again, so its question would keep the run
+    # waiting: when the server cannot say, it is asked again later.
+    if Enum.all?(listed, &match?({:ok, forms} when is_list(forms), &1)) do
+      drop_unlisted_forms(state, run_id, run, listed)
+    else
+      Logger.warning("opencode runner: cannot list the forms of #{run_id} yet")
+      schedule(state, {:gone_forms, run_id}, {:drop_gone_forms, run_id}, @evaluate_retry)
+    end
   end
 
   defp drop_unlisted_forms(state, run_id, run, listed) do
@@ -907,6 +924,12 @@ defmodule Conductor.OpenCode.Runner do
     else
       open? = Enum.any?(questions, fn {_, q} -> !q["answered"] end)
       status = if run.status == :waiting_for_input and not open?, do: :running, else: run.status
+
+      for %{answered_at: nil, qid: qid} = question <- Runs.list_questions(run_id),
+          Map.has_key?(run.questions, qid) and not Map.has_key?(questions, qid),
+          do: Runs.withdraw_question(question)
+
+      if status == :running and run.status != :running, do: Runs.set_run_state(run_id, :running)
       save(state, run_id, %{run | questions: questions, status: status})
     end
   end

@@ -435,6 +435,49 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert %{status: :running} = Runner.runs()[run_id]
   end
 
+  test "drops a form gone with the old server after a restart, also when its forms could not be read at first",
+       %{run: run, head: head} do
+    run_id = run.id
+
+    form = %{
+      "id" => "frm_old",
+      "fields" => [%{"key" => "q0", "type" => "text", "title" => "Which?"}]
+    }
+
+    question = %{"text" => "Which?", "form" => form, "session" => head, "answered" => false}
+
+    session = %{
+      "id" => head,
+      "location" => %{"directory" => @cwd},
+      "metadata" => %{
+        "conductor" => %{
+          "run_id" => run_id,
+          "status" => "waiting_for_input",
+          "models" => @models,
+          "questions" => %{"frm_old" => question}
+        }
+      }
+    }
+
+    Fake.update(&put_in(&1.sessions[head], session))
+    Runs.upsert_question(run_id, "frm_old", "Which?", form)
+
+    Fake.put_messages(head, [
+      Fake.user("msg_start" <> Base.encode16(run_id, case: :lower), "Implement #1"),
+      Fake.assistant("All done.\n\nDONE"),
+      Fake.idle()
+    ])
+
+    Fake.update(&Map.put(&1, :forms_fail, true))
+    start_runner()
+    sync()
+    assert %{status: :waiting_for_input} = Runner.runs()[run_id]
+
+    Fake.update(&Map.put(&1, :forms_fail, false))
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
+    assert Runs.list_questions(run_id) == []
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id
