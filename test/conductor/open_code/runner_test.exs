@@ -198,6 +198,69 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert Runs.list_questions(run_id) == []
   end
 
+  test "reads a message being written again after a failed read, even once the execution ended",
+       %{
+         run: run,
+         head: head
+       } do
+    start_runner()
+    {:ok, _} = Runner.start_run(run.id, @cwd, "Implement #1 [fake:hang]", @models)
+
+    writing =
+      Fake.assistant("", %{"id" => "msg_writing", "time" => %{"created" => 1}, "content" => []})
+
+    Fake.append(head, [writing])
+    sync()
+
+    # The message completes and the execution ends, but reading the message fails just then.
+    done =
+      Map.merge(writing, %{
+        "time" => %{"created" => 1, "completed" => 2},
+        "content" => [%{"type" => "text", "text" => "Whole"}]
+      })
+
+    Fake.update(&Map.put(&1, :message_fails, true))
+
+    Fake.put_messages(
+      head,
+      Enum.map(Fake.messages(head), &if(&1["id"] == "msg_writing", do: done, else: &1)) ++
+        [Fake.idle()]
+    )
+
+    Fake.emit(head, "session.step.ended", %{"sessionID" => head})
+    sync()
+
+    Fake.update(&Map.put(&1, :message_fails, false))
+    Fake.emit(head, "session.step.ended", %{"sessionID" => head})
+    sync()
+
+    assert %{payload: %{"content" => [%{"text" => "Whole"}]}} =
+             Enum.find(Runs.list_events(run.id), &(&1.entry == "msg_writing"))
+  end
+
+  test "leaves out a run whose start stopped before the prompt, so it can be started again", %{
+    run: run,
+    head: head
+  } do
+    session = %{
+      "id" => head,
+      "location" => %{"directory" => @cwd},
+      "metadata" => %{
+        "conductor" => %{"run_id" => run.id, "status" => "running", "models" => @models}
+      }
+    }
+
+    Fake.update(&put_in(&1.sessions[head], session))
+    start_runner()
+    sync()
+    assert Runner.runs()[run.id] == nil
+
+    run_id = run.id
+    assert {:ok, :running} = Runner.start_run(run_id, @cwd, "Implement #1", @models)
+    assert [%{"id" => "msg_start" <> _}] = Fake.requests("POST", "/api/session/#{head}/prompt")
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id

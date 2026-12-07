@@ -289,9 +289,15 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "GET", ["api", "session", sid, "message", id], _) do
-    case Enum.find(messages(sid), &(&1["id"] == id)) do
-      nil -> not_found(conn)
-      message -> data(conn, message)
+    cond do
+      get(&Map.get(&1, :message_fails, false)) ->
+        conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"})
+
+      message = Enum.find(messages(sid), &(&1["id"] == id)) ->
+        data(conn, message)
+
+      true ->
+        not_found(conn)
     end
   end
 

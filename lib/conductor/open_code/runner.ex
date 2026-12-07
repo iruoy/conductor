@@ -674,7 +674,11 @@ defmodule Conductor.OpenCode.Runner do
     case Client.list_sessions(limit: 500) do
       {:ok, sessions} ->
         heads =
-          for s <- sessions, is_nil(s["parentID"]), get_in(s, ["metadata", "conductor"]), do: s
+          for s <- sessions,
+              is_nil(s["parentID"]),
+              get_in(s, ["metadata", "conductor"]),
+              started?(s),
+              do: s
 
         heads
         |> Enum.reduce(state, &recover_head(&2, &1, sessions))
@@ -687,6 +691,19 @@ defmodule Conductor.OpenCode.Runner do
       {:error, reason} ->
         Logger.error("opencode runner could not list sessions: #{inspect(reason)}")
         state
+    end
+  end
+
+  # A running run's head without the start message is a start that stopped between creating the session and sending
+  # the prompt. It is left out: the Coordinator starts a run the runner does not know again, and `start_run` picks
+  # up the session and sends the prompt with the same id. When the messages cannot be read, the run is kept.
+  defp started?(%{"id" => head, "metadata" => %{"conductor" => meta}}) do
+    with "running" <- meta["status"] || "running",
+         {:ok, messages} <- Client.messages(head) do
+      start = "msg_start" <> hex(meta["run_id"])
+      Enum.any?(messages, &(&1["id"] == start))
+    else
+      _ -> true
     end
   end
 
@@ -833,7 +850,8 @@ defmodule Conductor.OpenCode.Runner do
     with %{} = session <- state.sessions[sid],
          {:ok, new, cursor} <- Client.messages_after(sid, session.cursor) do
       new_ids = MapSet.new(new, & &1["id"])
-      messages = Enum.map(reread(sid, session.open, new_ids) ++ new, &Feed.clean/1)
+      {reread, retry} = reread(sid, session.open, new_ids)
+      messages = Enum.map(reread ++ new, &Feed.clean/1)
       hashes = Map.new(messages, &{&1["id"], :erlang.phash2(&1)})
       changed = Enum.reject(messages, &(session.sent[&1["id"]] == hashes[&1["id"]]))
 
@@ -856,7 +874,7 @@ defmodule Conductor.OpenCode.Runner do
         session
         | sent: Map.merge(session.sent, hashes),
           cursor: cursor,
-          open: open_ids(session.open, messages),
+          open: Enum.uniq(retry ++ open_ids(session.open, messages)),
           attached: true
       })
     else
@@ -865,11 +883,18 @@ defmodule Conductor.OpenCode.Runner do
   end
 
   # The open messages as they are now, but for those the new page holds already; one that is gone is dropped.
+  # Returns the messages read and the ids to read again: one that could not be read stays open, whatever came
+  # after it; one the server no longer has is dropped.
   defp reread(sid, open, new_ids) do
-    for id <- open,
-        not MapSet.member?(new_ids, id),
-        {:ok, message} <- [Client.message(sid, id)],
-        do: message
+    open
+    |> Enum.reject(&MapSet.member?(new_ids, &1))
+    |> Enum.reduce({[], []}, fn id, {read, retry} ->
+      case Client.message(sid, id) do
+        {:ok, message} -> {read ++ [message], retry}
+        {:error, "opencode HTTP 404" <> _} -> {read, retry}
+        {:error, _} -> {read, retry ++ [id]}
+      end
+    end)
   end
 
   defp open_ids(open, messages) do
