@@ -690,23 +690,18 @@ defmodule ConductorWeb.RunLive do
 
   defp question_field(%{field: %{"type" => "confirm"}} = assigns) do
     ~H"""
-    <div id={@id} data-field-type="confirm" class="fieldset min-w-0 p-0">
-      <label for={"#{@id}-toggle"} class="flex cursor-pointer items-start gap-2">
-        <input type="hidden" name={"answer[#{@field["key"]}]"} value="false" />
-        <input
-          type="checkbox"
-          id={"#{@id}-toggle"}
-          name={"answer[#{@field["key"]}]"}
-          value="true"
-          class="toggle toggle-sm toggle-primary mt-0.5"
-        />
-        <span class="min-w-0 text-[13px]">
-          <span class="block font-medium">{@field["title"]}</span>
-          <span :if={@field["description"]} class="block text-xs text-fg-secondary">
-            {@field["description"]}
-          </span>
-        </span>
-      </label>
+    <div id={@id} data-field-type="confirm" class="min-w-0">
+      <.input
+        type="checkbox"
+        id={"#{@id}-toggle"}
+        name={"answer[#{@field["key"]}]"}
+        value={false}
+        label={@field["title"]}
+        class="toggle toggle-sm toggle-primary"
+      />
+      <p :if={@field["description"]} class="-mt-1 pl-10 text-xs text-fg-secondary">
+        {@field["description"]}
+      </p>
     </div>
     """
   end

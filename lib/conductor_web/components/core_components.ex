@@ -76,6 +76,7 @@ defmodule ConductorWeb.CoreComponents do
   attr :errors, :list, default: []
   attr :prompt, :string, default: nil, doc: "the prompt for select inputs"
   attr :options, :list, doc: "the options to pass to Phoenix.HTML.Form.options_for_select/2"
+  attr :class, :any, default: nil, doc: "the checkbox's classes, instead of the default ones"
   attr :rest, :global, include: ~w(disabled form max min placeholder rows step)
 
   def input(%{field: %Phoenix.HTML.FormField{} = field} = assigns) do
@@ -112,7 +113,7 @@ defmodule ConductorWeb.CoreComponents do
             name={@name}
             value="true"
             checked={@checked}
-            class="checkbox checkbox-xs"
+            class={@class || "checkbox checkbox-xs"}
             {@rest}
           />{@label}
         </span>
