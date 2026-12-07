@@ -75,8 +75,9 @@ defmodule Conductor.Classification do
   @doc false
   def decide(request), do: decide(request, 3)
 
-  # opencode loads a directory on its first request there: until then it finds no model, so a decision request
-  # right after opencode (re)started answers "not found". The next one, moments later, is answered.
+  # opencode loads a directory on its first request there, and again after it evicted it for being idle, without
+  # waiting for the directory's plugins: until they are loaded it finds no model, so the decision request answers
+  # "not found" (anomalyco/opencode#67008). The next one, moments later, is answered.
   defp decide(request, tries) do
     case Client.decisions(request, Server.data_dir()) do
       {:error, "opencode HTTP 404" <> _} when tries > 1 ->

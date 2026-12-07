@@ -88,9 +88,9 @@ defmodule Conductor.OpenCode.Runner do
   def decision_models, do: models("decision")
 
   # opencode loads its model catalog in the background after it starts, and providers that come from plugins (Claude
-  # Agent's) only once its plugins have loaded, which it shows by listing them: until it does, or for 5 seconds, the
-  # models are not read yet. An empty list is retried for a few seconds too. Decision models are asked for together
-  # with the chat models: on their own, opencode can answer none right after it starts.
+  # Agent's) only once its plugins have loaded (anomalyco/opencode#67008), which it shows by listing them: until it
+  # does, or for 5 seconds, the models are not read yet. An empty list is retried for a few seconds too. Decision
+  # models are asked for together with the chat models: on their own, opencode can answer none right after it starts.
   defp models(type) do
     await_plugins(25)
     models(type, 15)

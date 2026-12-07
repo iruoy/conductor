@@ -49,8 +49,9 @@ defmodule Conductor.OpenCode.Server do
 
   @doc """
   Declares a run's subagents like `put_run/2`, and waits until opencode has them for `directory`: it reads the config
-  when it sees the file change, and a directory it has not served before only some time after the first request, so
-  a prompt sent at once could find no subagents to give work to. After `timeout` ms it goes on without them.
+  when it sees the file change, and a directory it has not served before only some time after the first request
+  (until then it lists only the agents loaded so far, anomalyco/opencode#63192), so a prompt sent at once could find
+  no subagents to give work to. After `timeout` ms it goes on without them.
   """
   def put_run(run_id, models, directory, timeout \\ 5_000) do
     put_runs([{run_id, models, directory}], timeout)
