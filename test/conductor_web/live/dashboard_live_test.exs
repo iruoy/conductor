@@ -54,6 +54,19 @@ defmodule ConductorWeb.DashboardLiveTest do
     refute has_element?(view, "#live-log")
   end
 
+  test "the live log stays open when a question of its run is withdrawn", %{
+    conn: conn,
+    project: project
+  } do
+    run = run_fixture(project, "shop-1", %{status: :running})
+    {:ok, question} = Runs.upsert_question(run.id, "frm_1", "Which database?")
+    {:ok, view, _html} = live(conn, ~p"/")
+    view |> element("#log-shop-1-1") |> render_click()
+
+    Runs.withdraw_question(question)
+    assert has_element?(view, "#live-log")
+  end
+
   test "lists runs, streams the live log, and retries", %{conn: conn, project: project} do
     run = run_fixture(project, "shop-1", %{status: :failed, error: "boom"})
     {:ok, view, html} = live(conn, ~p"/")
