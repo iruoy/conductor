@@ -222,17 +222,17 @@ defmodule ConductorWeb.ProviderComponents do
         <.icon name="hero-arrow-top-right-on-square-micro" class="size-4 shrink-0" />
         {@attempt.data["url"]}
       </a>
-      <form
+      <.form
         :if={@attempt.data["mode"] == "code" or @attempt.data["paste"]}
+        for={@attempt.form}
         id="oauth-code-form"
         phx-submit="complete_sign_in"
         class="flex items-end gap-2"
       >
         <div class="grow">
           <.input
+            field={@attempt.form[:code]}
             id="oauth-code"
-            name="code"
-            value=""
             autocomplete="off"
             label={
               if(@attempt.data["mode"] == "code",
@@ -245,7 +245,7 @@ defmodule ConductorWeb.ProviderComponents do
         <button class="btn btn-sm btn-primary mb-1 h-7 min-h-0" phx-disable-with="Checking…">
           Finish
         </button>
-      </form>
+      </.form>
       <div class="flex items-center justify-between gap-2">
         <span
           :if={@attempt.data["mode"] != "code"}

@@ -518,7 +518,14 @@ defmodule ConductorWeb.ConfigLive do
             send(self(), :poll_sign_in)
 
             {:noreply,
-             assign(socket, attempt: %{integration: integration["id"], name: name, data: attempt})}
+             assign(socket,
+               attempt: %{
+                 integration: integration["id"],
+                 name: name,
+                 data: attempt,
+                 form: to_form(%{}, as: :sign_in)
+               }
+             )}
 
           {:error, reason} ->
             {:noreply,
@@ -534,7 +541,7 @@ defmodule ConductorWeb.ConfigLive do
 
   def handle_event(
         "complete_sign_in",
-        %{"code" => code},
+        %{"sign_in" => %{"code" => code}},
         %{assigns: %{attempt: attempt}} = socket
       )
       when not is_nil(attempt) do

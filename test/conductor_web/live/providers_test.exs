@@ -131,10 +131,10 @@ defmodule ConductorWeb.ProvidersTest do
     connect_form(view, %{"integration" => "openai"})
     view |> form("#connect-form", connect: %{method: "1"}) |> render_submit()
 
-    view |> form("#oauth-code-form", code: "nope") |> render_submit()
+    view |> form("#oauth-code-form", sign_in: %{code: "nope"}) |> render_submit()
     assert has_element?(view, "#flash-error", "That code is not valid")
 
-    view |> form("#oauth-code-form", code: "good") |> render_submit()
+    view |> form("#oauth-code-form", sign_in: %{code: "good"}) |> render_submit()
     _ = render(view)
     assert has_element?(view, "[id^='connection-openai-']")
 
