@@ -34,6 +34,29 @@ defmodule Conductor.OpenCode.FeedTest do
     assert Feed.last_answer(resumed) == nil
   end
 
+  test "reads the last answer of the last execution only, its text parts as lines" do
+    answer = fn texts ->
+      %{
+        "type" => "assistant",
+        "finish" => "stop",
+        "content" => for(text <- texts, do: %{"type" => "text", "text" => text})
+      }
+    end
+
+    idle = %{"type" => "idle", "outcome" => "succeeded"}
+
+    # An execution the agent started itself (subagents woke it) that ends without text has no answer: the one
+    # before its start does not decide it.
+    woken =
+      [%{"type" => "user", "text" => "Go"}, answer.(["Started the subtasks.\n\nDONE"]), idle] ++
+        [%{"type" => "assistant", "finish" => "stop", "content" => []}, idle]
+
+    assert Feed.last_answer(woken) == nil
+
+    text = Feed.last_answer([answer.(["Pushed the branch.", "DONE"]), idle])
+    assert Feed.parse_verdict(text) == %{outcome: "completed", error: nil}
+  end
+
   test "drops provider-native data from messages and their parts" do
     message = %{
       "type" => "assistant",

@@ -32,18 +32,20 @@ defmodule Conductor.OpenCode.Feed do
 
   @doc """
   The text of the session's last answer since it was last told something, or `nil` when it has none: an answer
-  from an earlier turn does not end this one.
+  from an earlier turn does not end this one, nor does one from before the execution's start (the `idle` marker
+  of the execution before it, as when subagents wake the agent). Its text parts are separate lines.
   """
   def last_answer(messages) do
     messages
     |> Enum.reverse()
-    |> Enum.take_while(&(&1["type"] != "user"))
+    |> Enum.drop_while(&(&1["type"] == "idle"))
+    |> Enum.take_while(&(&1["type"] not in ["user", "idle"]))
     |> Enum.find_value(fn
       %{"type" => "assistant", "content" => content} ->
         text =
-          Enum.map_join(content, "", fn part ->
-            if part["type"] == "text", do: part["text"], else: ""
-          end)
+          (content || [])
+          |> Enum.filter(&(&1["type"] == "text"))
+          |> Enum.map_join("\n", &(&1["text"] || ""))
 
         if String.trim(text) != "", do: text
 
