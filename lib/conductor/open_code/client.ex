@@ -90,7 +90,8 @@ defmodule Conductor.OpenCode.Client do
   @doc "Asks a decision model typed questions about some input; stateless."
   def decisions(attrs), do: post("/api/experimental/generate/decisions", attrs)
 
-  def reload(directory), do: request(:post, "/api/location/reload", params: [location: directory])
+  @doc "The agents opencode has for a directory: the config's, once it has read it."
+  def agents(directory), do: get("/api/agent", location: directory)
 
   @doc "Options for a streaming `Req` request of the server's event stream (`/api/event`): every session's events."
   def event_request do

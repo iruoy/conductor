@@ -45,6 +45,48 @@ defmodule Conductor.OpenCode.Server do
   @doc "Declares a run's subagents on these models (`%{\"low\" => ref, ...}`, falling back to high, then head)."
   def put_run(run_id, models), do: call({:put_run, run_id, models})
 
+  @doc """
+  Declares a run's subagents like `put_run/2`, and waits until opencode has them for `directory`: it reads the config
+  when it sees the file change, and a directory it has not served before only some time after the first request, so
+  a prompt sent at once could find no subagents to give work to. After `timeout` ms it goes on without them.
+  """
+  def put_run(run_id, models, directory, timeout \\ 5_000) do
+    with :ok <- put_run(run_id, models) do
+      if GenServer.whereis(__MODULE__), do: await_subagents(run_id, directory, timeout), else: :ok
+    end
+  end
+
+  @doc false
+  def await_subagents(run_id, directory, timeout) do
+    names = MapSet.new(@complexities, &subagent(run_id, &1))
+    deadline = System.monotonic_time(:millisecond) + timeout
+    await_subagents(names, directory, deadline, run_id)
+  end
+
+  defp await_subagents(names, directory, deadline, run_id) do
+    known =
+      case Conductor.OpenCode.Client.agents(directory) do
+        {:ok, agents} when is_list(agents) -> MapSet.new(agents, & &1["id"])
+        _ -> MapSet.new()
+      end
+
+    cond do
+      MapSet.subset?(names, known) ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        Logger.warning(
+          "opencode has not loaded the subagents of #{run_id} yet; going on without waiting"
+        )
+
+        {:error, :timeout}
+
+      true ->
+        Process.sleep(100)
+        await_subagents(names, directory, deadline, run_id)
+    end
+  end
+
   @doc "Removes a settled run's subagents; `put_run/2` brings them back when the run goes on."
   def drop_run(run_id), do: call({:drop_run, run_id})
 

@@ -262,6 +262,9 @@ defmodule Conductor.FakeOpenCode do
       else: page(conn, get(&Enum.sort_by(Map.values(&1.sessions), fn s -> s["id"] end)), params)
   end
 
+  defp respond(conn, "GET", ["api", "agent"], _),
+    do: data(conn, Enum.map(get(&Map.get(&1, :agents, [])), &%{"id" => &1, "name" => &1}))
+
   defp respond(conn, "GET", ["api", "session", "active"], _) do
     if get(&Map.get(&1, :active_fails, false)),
       do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),

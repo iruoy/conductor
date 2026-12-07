@@ -223,7 +223,7 @@ defmodule Conductor.OpenCode.Runner do
     with %{} = run <- state.runs[run_id] || {:error, :unknown_run},
          true <- run.status == :settled || {:error, :not_settled},
          {:ok, prompt} <- resume_prompt(run, id, text),
-         :ok <- Server.put_run(run_id, run.models),
+         :ok <- declare(run_id, run.models, run.cwd),
          {:ok, _} <- prompt_or_drop(run_id, run.head, prompt) do
       run = %{
         run
@@ -285,7 +285,7 @@ defmodule Conductor.OpenCode.Runner do
       metadata: %{"conductor" => metadata(run_id, run)}
     }
 
-    with :ok <- Server.put_run(run_id, models),
+    with :ok <- declare(run_id, models, cwd),
          {:ok, _} <- Client.create_session(attrs),
          {:ok, _} <- Client.prompt(head, %{id: "msg_start" <> hex(run_id), text: prompt}) do
       state = state |> put_run(run_id, run) |> track_session(head, run_id, "head")
@@ -298,6 +298,15 @@ defmodule Conductor.OpenCode.Runner do
         # The run's subagents were declared for it; a run that does not start has no use for them.
         Server.drop_run(run_id)
         {error, state}
+    end
+  end
+
+  # Declares the run's subagents, before a prompt that may give them work. opencode not having them yet does not
+  # keep the run from going on: the head can still do the work itself.
+  defp declare(run_id, models, cwd) do
+    case Server.put_run(run_id, models, cwd) do
+      {:error, :timeout} -> :ok
+      other -> other
     end
   end
 
@@ -823,7 +832,7 @@ defmodule Conductor.OpenCode.Runner do
   defp recover_run(state, _run_id, %{status: :settled}), do: state
 
   defp recover_run(state, run_id, run) do
-    Server.put_run(run_id, run.models)
+    declare(run_id, run.models, run.cwd)
     state = Enum.reduce(run.sessions, state, &refresh(&2, &1))
     state = drop_gone_forms(state, run_id)
     state = resume_interrupted(state, run_id)

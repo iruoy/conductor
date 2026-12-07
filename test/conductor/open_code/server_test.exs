@@ -1,5 +1,6 @@
 defmodule Conductor.OpenCode.ServerTest do
-  use ExUnit.Case, async: true
+  # The fake opencode is shared with every process.
+  use ExUnit.Case, async: false
   alias Conductor.OpenCode.Server
 
   test "declares each open run's subagents on its own models, visible to the subagent tool" do
@@ -27,5 +28,23 @@ defmodule Conductor.OpenCode.ServerTest do
 
     assert document["automations"] == false
     assert %{action: "tool.use", resource: "generate_*", effect: "deny"} in document["policies"]
+  end
+
+  describe "waiting for a run's subagents" do
+    setup do
+      Conductor.FakeOpenCode.start()
+      :ok
+    end
+
+    test "returns once opencode has them for the directory" do
+      names = for c <- ~w(low medium high), do: Server.subagent("shop-1-1", c)
+      Conductor.FakeOpenCode.update(&Map.put(&1, :agents, ["build" | names]))
+      assert :ok = Server.await_subagents("shop-1-1", "/tmp/shop", 1_000)
+    end
+
+    test "gives up after the timeout when opencode does not have them" do
+      Conductor.FakeOpenCode.update(&Map.put(&1, :agents, [Server.subagent("shop-1-1", "low")]))
+      assert {:error, :timeout} = Server.await_subagents("shop-1-1", "/tmp/shop", 300)
+    end
   end
 end
