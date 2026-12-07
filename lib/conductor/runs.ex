@@ -129,9 +129,7 @@ defmodule Conductor.Runs do
   A failed run the agent can go on with in the same conversation: the latest attempt, and one that got as far as
   running (its models are kept when it starts). Whether there is anything to pick up again is the runner's to say.
   """
-  # A run the opencode runner started: one from the pi runner kept pi's model references and has no session to go on
-  # in (Retry starts it again).
-  def continuable?(%Run{models: %{"head" => %{"providerID" => _}}} = run), do: retryable?(run)
+  def continuable?(%Run{models: models} = run) when is_map(models), do: retryable?(run)
   def continuable?(%Run{}), do: false
 
   @doc "The other runs of the same issue as `run`, the first attempt first."
@@ -205,7 +203,6 @@ defmodule Conductor.Runs do
         :fail,
         :set_workspace_path,
         :set_branch,
-        :set_models,
         :set_classifications,
         :clear_workspace
       ] do

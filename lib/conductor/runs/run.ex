@@ -123,10 +123,6 @@ defmodule Conductor.Runs.Run do
       accept [:branch]
     end
 
-    update :set_models do
-      accept [:models]
-    end
-
     update :clear_workspace do
       accept []
       change set_attribute(:workspace_path, nil)
@@ -229,7 +225,7 @@ defmodule Conductor.Runs.Run do
 
     # The models the runner got in `start_run`, by role (`head`, `low`, `medium`, `high`), each an opencode model
     # reference `%{"providerID" => _, "id" => _}` with `"variant"` when one was chosen; set when the run is
-    # provisioned. A run from the pi runner kept `%{"provider" => _, "modelId" => _, "reasoning" => _}`.
+    # provisioned.
     attribute :models, :map, public?: true
     attribute :classifications, :map, public?: true
     create_timestamp :inserted_at, type: :utc_datetime

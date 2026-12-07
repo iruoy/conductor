@@ -95,18 +95,4 @@ defmodule Conductor.ConfigTest do
     assert Config.run_models(settings) ==
              Map.merge(expected, %{"medium" => expected["head"], "high" => expected["head"]})
   end
-
-  test "model choices stored in the pi runner's shape are dropped, so the head has no model" do
-    settings = Config.get_settings()
-    pi = %{"head" => %{"provider" => "anthropic", "modelId" => "claude-fable-5-2"}}
-
-    Conductor.Repo.query!("UPDATE settings SET models = $1 WHERE id = $2", [
-      pi,
-      settings.id
-    ])
-
-    settings = Config.get_settings()
-    assert settings.models == %{}
-    assert Config.run_models(settings) == nil
-  end
 end

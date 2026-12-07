@@ -3,9 +3,6 @@ defmodule Conductor.Config.Models do
   The model of each role (`head`, `low`, `medium`, `high`), persisted as a string-keyed JSON map of opencode model
   references: `%{"providerID" => _, "id" => _}`, with `"variant"` when one is chosen (without one, the model runs
   at opencode's default for it).
-
-  A stored choice in another shape, such as the pi runner's `provider`/`modelId`, is dropped when read: its provider
-  names do not map onto opencode's, so the role has no model until one is chosen again.
   """
   use Ash.Type
 
@@ -20,7 +17,7 @@ defmodule Conductor.Config.Models do
 
   @impl true
   def cast_stored(nil, _), do: {:ok, nil}
-  def cast_stored(models, _) when is_map(models), do: {:ok, normalize(models)}
+  def cast_stored(models, _) when is_map(models), do: {:ok, models}
   def cast_stored(_, _), do: :error
 
   defp normalize(models) do
