@@ -43,6 +43,7 @@ defmodule ConductorWeb.ProviderComponents do
 
       <div
         :if={@integrations_error}
+        id="providers-error"
         role="alert"
         class="mx-4 mb-3 flex items-center gap-2 rounded-md bg-chip-warning-bg px-3 py-1.5 text-chip-warning-fg"
       >

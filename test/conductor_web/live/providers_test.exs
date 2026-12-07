@@ -33,6 +33,14 @@ defmodule ConductorWeb.ProvidersTest do
     assert has_element?(view, "#providers-count", "0")
   end
 
+  test "says so when opencode cannot list the providers", %{conn: conn} do
+    Fake.update(&Map.put(&1, :integrations_fail, true))
+    {:ok, view, _} = live(conn, ~p"/config")
+
+    assert has_element?(view, "#providers-error", "opencode HTTP 503")
+    refute has_element?(view, "#connections [id^='connection-']")
+  end
+
   test "connects a provider with an API key, which is neither kept nor shown", %{conn: conn} do
     {:ok, view, _} = live(conn, ~p"/config")
     connect_form(view, %{"integration" => "openai"})

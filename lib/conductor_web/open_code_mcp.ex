@@ -105,7 +105,7 @@ defmodule ConductorWeb.OpenCodeMCP do
         {:ok, %{content: [%{type: "text", text: text}]}}
 
       {:error, reason} ->
-        {:ok, %{isError: true, content: [%{type: "text", text: to_string(reason)}]}}
+        {:ok, %{isError: true, content: [%{type: "text", text: Conductor.Reason.text(reason)}]}}
     end
   end
 

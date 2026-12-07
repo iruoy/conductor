@@ -123,7 +123,10 @@ defmodule Conductor.Poller do
         :ok
 
       {:error, reason} ->
-        Logger.error("poller: #{project.repo.name} pickup failed: #{reason}")
+        Logger.error(
+          "poller: #{project.repo.name} pickup failed: #{Conductor.Reason.text(reason)}"
+        )
+
         {:error, reason}
     end
   end

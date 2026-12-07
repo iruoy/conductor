@@ -734,7 +734,7 @@ defmodule ConductorWeb.ConfigLive do
     if connected?(socket) do
       case Integrations.list() do
         {:ok, integrations} -> assign(socket, integrations: integrations, integrations_error: nil)
-        {:error, reason} -> assign(socket, integrations_error: reason)
+        {:error, reason} -> assign(socket, integrations_error: Reason.text(reason))
       end
     else
       socket
@@ -831,8 +831,11 @@ defmodule ConductorWeb.ConfigLive do
   # A new repository is chosen from the token account's repositories; an existing one is edited by hand.
   defp load_github_repos(%{assigns: %{repo: %Repository{id: nil}}} = socket) do
     case GitHub.repositories() do
-      {:ok, repos} -> assign(socket, github_repos: repos, github_repos_error: nil)
-      {:error, reason} -> assign(socket, github_repos: nil, github_repos_error: reason)
+      {:ok, repos} ->
+        assign(socket, github_repos: repos, github_repos_error: nil)
+
+      {:error, reason} ->
+        assign(socket, github_repos: nil, github_repos_error: Reason.text(reason))
     end
   end
 
@@ -850,7 +853,11 @@ defmodule ConductorWeb.ConfigLive do
         assign(socket, github_projects: projects, github_login: login, github_projects_error: nil)
 
       {:error, reason} ->
-        assign(socket, github_projects: nil, github_login: nil, github_projects_error: reason)
+        assign(socket,
+          github_projects: nil,
+          github_login: nil,
+          github_projects_error: Reason.text(reason)
+        )
     end
   end
 

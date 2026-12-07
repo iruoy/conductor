@@ -490,7 +490,11 @@ defmodule Conductor.FakeOpenCode do
   defp respond(conn, "GET", ["api", "shell", _shell, "output"], _),
     do: data(conn, %{"output" => "", "cursor" => 0, "size" => 0, "truncated" => false})
 
-  defp respond(conn, "GET", ["api", "integration"], _), do: data(conn, get(& &1.integrations))
+  defp respond(conn, "GET", ["api", "integration"], _) do
+    if fails?(:integrations_fail),
+      do: unavailable(conn),
+      else: data(conn, get(& &1.integrations))
+  end
 
   # A key is refused when it is "bad", as a provider would refuse it.
   defp respond(conn, "POST", ["api", "integration", id, "connect", "key"], body) do
