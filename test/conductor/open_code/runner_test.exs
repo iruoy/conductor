@@ -115,6 +115,24 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert ["sub:Subtask #2"] = for({"ses_missed", role} <- Runs.conversations(run.id), do: role)
   end
 
+  test "waits when the server cannot say whether subagents still work", %{run: run, head: head} do
+    runner = start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+
+    Fake.update(&(&1 |> Map.put(:active_fails, true) |> Map.put(:active, MapSet.new())))
+    Fake.append(head, [Fake.assistant("Started the subagents."), Fake.idle()])
+    Fake.emit(head, "session.execution.succeeded", %{"sessionID" => head})
+    sync()
+    refute_received {:run_settled, _, _}
+    assert Runs.list_questions(run_id) == []
+
+    Fake.update(&Map.put(&1, :active_fails, false))
+    Fake.append(head, [Fake.assistant("All done.\n\nDONE"), Fake.idle()])
+    send(runner, {:evaluate, run_id})
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id

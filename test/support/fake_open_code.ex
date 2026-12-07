@@ -258,8 +258,11 @@ defmodule Conductor.FakeOpenCode do
 
   defp respond(conn, "GET", ["api", "session"], _), do: data(conn, get(&Map.values(&1.sessions)))
 
-  defp respond(conn, "GET", ["api", "session", "active"], _),
-    do: data(conn, get(&Map.new(&1.active, fn sid -> {sid, %{"type" => "busy"}} end)))
+  defp respond(conn, "GET", ["api", "session", "active"], _) do
+    if get(&Map.get(&1, :active_fails, false)),
+      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+      else: data(conn, get(&Map.new(&1.active, fn sid -> {sid, %{"type" => "busy"}} end)))
+  end
 
   defp respond(conn, "POST", ["api", "session"], body) do
     session = Map.put(body, "time", %{"created" => tick()})

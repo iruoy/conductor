@@ -45,6 +45,7 @@ defmodule Conductor.OpenCode.Runner do
 
   @live_interval 200
   @shell_interval 1_000
+  @evaluate_retry 2_000
   @output_max 16_000
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -365,6 +366,11 @@ defmodule Conductor.OpenCode.Runner do
     {:noreply, state}
   end
 
+  def handle_info({:evaluate, run_id}, state) do
+    state = %{state | timers: Map.delete(state.timers, {:evaluate, run_id})}
+    {:noreply, evaluate(state, run_id)}
+  end
+
   def handle_info({:poll_shells, session}, state) do
     state = %{state | timers: Map.delete(state.timers, {:shells, session})}
     {:noreply, poll_shells(state, session)}
@@ -538,15 +544,25 @@ defmodule Conductor.OpenCode.Runner do
       run == nil or run.status == :settled -> state
       run.aborted -> settle(state, run_id, failed("aborted"))
       Enum.any?(run.questions, fn {_, q} -> !q["answered"] end) -> state
-      any_active?(run) -> state
-      true -> decide(state, run_id)
+      true -> decide_when_idle(state, run_id, run)
     end
   end
 
-  defp any_active?(run) do
+  # Decides only when no session of the run is active. When the server cannot say, it asks again later: a subagent
+  # may still be working, and deciding now could settle the run or turn an interim answer into a question.
+  defp decide_when_idle(state, run_id, run) do
     case Client.active_sessions() do
-      {:ok, active} when is_map(active) -> Enum.any?(run.sessions, &Map.has_key?(active, &1))
-      _ -> false
+      {:ok, active} when is_map(active) ->
+        if Enum.any?(run.sessions, &Map.has_key?(active, &1)),
+          do: state,
+          else: decide(state, run_id)
+
+      other ->
+        Logger.warning(
+          "opencode runner: cannot tell whether #{run_id} is idle: #{inspect(other)}"
+        )
+
+        schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
     end
   end
 
