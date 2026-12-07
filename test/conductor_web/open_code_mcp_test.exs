@@ -84,6 +84,40 @@ defmodule ConductorWeb.OpenCodeMCPTest do
     assert text =~ "not the issue of this run"
   end
 
+  test "tells a call without arguments or with a status that is no text what is missing", %{
+    conn: conn
+  } do
+    Fake.start()
+    start_supervised!({Runner, forward_to: self()})
+    run = run_fixture(project_fixture(), "shop-1", %{status: :running})
+    {:ok, _} = Runner.start_run(run.id, "/work", "Work [fake:hang]", %{})
+    meta = %{"ai.opencode/sessionID" => Fake.head(run.id)}
+
+    no_arguments = %{
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: %{name: "set_issue_status", _meta: meta}
+    }
+
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}} =
+             json_response(rpc(conn, no_arguments), 200)
+
+    assert text =~ "number must be an issue number"
+
+    bad_status = %{
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: %{name: "set_issue_status", arguments: %{number: 1, status: 5}, _meta: meta}
+    }
+
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}} =
+             json_response(rpc(build_conn(), bad_status), 200)
+
+    assert text =~ "status is required"
+  end
+
   test "finds the run of a subagent's session the runner does not know yet", %{conn: conn} do
     Fake.start()
     start_supervised!({Runner, forward_to: self()})

@@ -84,8 +84,10 @@ defmodule ConductorWeb.OpenCodeMCP do
   defp method("ping", _params), do: {:ok, %{}}
   defp method("tools/list", _params), do: {:ok, %{tools: [@tool]}}
 
-  defp method("tools/call", %{"name" => "set_issue_status", "arguments" => args} = params) do
+  defp method("tools/call", %{"name" => "set_issue_status"} = params) do
     session = get_in(params, ["_meta", "ai.opencode/sessionID"])
+    # A call without arguments is still this tool's: it is told what is missing.
+    args = if is_map(params["arguments"]), do: params["arguments"], else: %{}
 
     result =
       with run_id when is_binary(run_id) <-
@@ -94,7 +96,7 @@ defmodule ConductorWeb.OpenCodeMCP do
            %{} = run <- Runs.get_run(run_id) || {:error, "Unknown run #{run_id}"},
            {:ok, number} <- integer(args["number"]),
            :ok <- in_run(run, number),
-           status when is_binary(status) <- args["status"] || {:error, "status is required"} do
+           {:ok, status} <- status(args["status"]) do
         set_issue_status(run.project, number, status)
       end
 
@@ -163,4 +165,7 @@ defmodule ConductorWeb.OpenCodeMCP do
   end
 
   defp integer(_n), do: {:error, "number must be an issue number"}
+
+  defp status(status) when is_binary(status), do: {:ok, status}
+  defp status(_status), do: {:error, "status is required"}
 end
