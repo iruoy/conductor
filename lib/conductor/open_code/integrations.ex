@@ -13,7 +13,7 @@ defmodule Conductor.OpenCode.Integrations do
   A connection is a stored credential, or an environment variable opencode found. Secrets never leave opencode:
   the integration list holds none.
   """
-  alias Conductor.OpenCode.{Client, Server}
+  alias Conductor.OpenCode.{Client, Error, Server}
 
   @doc """
   Every integration, by name: `%{"id", "name", "methods", "connections"}` as opencode lists them, and
@@ -48,7 +48,6 @@ defmodule Conductor.OpenCode.Integrations do
     attrs = %{methodID: id, answer: answer(fields)}
 
     case Client.start_oauth(integration, attrs, Server.data_dir()) do
-      {:ok, %{"data" => %{"attemptID" => _} = attempt}} -> {:oauth, attempt}
       {:ok, %{"attemptID" => _} = attempt} -> {:oauth, attempt}
       {:ok, other} -> {:error, "opencode started no sign-in: #{inspect(other)}"}
       error -> error
@@ -68,8 +67,8 @@ defmodule Conductor.OpenCode.Integrations do
       {:ok, %{"status" => "failed"} = status} -> {:failed, status["message"] || "sign-in failed"}
       {:ok, %{"status" => _}} -> :pending
       # opencode no longer has the sign-in: it was cancelled, expired, or went with a restart.
-      {:error, "opencode HTTP 404" <> _} -> {:failed, "opencode no longer has this sign-in"}
-      {:error, reason} -> {:unknown, reason}
+      {:error, %Error{status: 404}} -> {:failed, "opencode no longer has this sign-in"}
+      {:error, error} -> {:unknown, Exception.message(error)}
     end
   end
 

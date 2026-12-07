@@ -59,7 +59,7 @@ defmodule Conductor.OpenCode.ServerTest do
     test "returns once opencode has them for the directory" do
       names = for c <- ~w(low medium high), do: Server.subagent("shop-1-1", c)
       Conductor.FakeOpenCode.update(&Map.put(&1, :agents, ["build" | names]))
-      assert :ok = Server.await_subagents("shop-1-1", "/tmp/shop", 1_000)
+      assert :ok = Server.await_subagents([{"shop-1-1", "/tmp/shop"}], 1_000)
     end
 
     test "waits for several runs at once" do
@@ -79,7 +79,7 @@ defmodule Conductor.OpenCode.ServerTest do
 
     test "gives up after the timeout when opencode does not have them" do
       Conductor.FakeOpenCode.update(&Map.put(&1, :agents, [Server.subagent("shop-1-1", "low")]))
-      assert {:error, :timeout} = Server.await_subagents("shop-1-1", "/tmp/shop", 300)
+      assert {:error, :timeout} = Server.await_subagents([{"shop-1-1", "/tmp/shop"}], 300)
     end
   end
 end

@@ -45,38 +45,28 @@ defmodule Conductor.OpenCode.Server do
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
-  @doc "Declares a run's subagents on these models (`%{\"low\" => ref, ...}`, falling back to high, then head)."
-  def put_run(run_id, models), do: call({:put_run, run_id, models})
-
   @doc """
   Declares a run's subagents like `put_run/2`, and waits until opencode has them for `directory`: it reads the config
   when it sees the file change, and a directory it has not served before only some time after the first request
   (until then it lists only the agents loaded so far, anomalyco/opencode#63192), so a prompt sent at once could find
-  no subagents to give work to. After `timeout` ms it goes on without them.
+  no subagents to give work to. After `timeout` ms it goes on without them: the head can still do the work itself.
+
+  `models` is `%{"low" => ref, ...}`, a complexity falling back to high, then head.
   """
   def put_run(run_id, models, directory, timeout \\ 5_000) do
     put_runs([{run_id, models, directory}], timeout)
   end
 
-  @doc "Declares several runs' subagents (`[{run_id, models, directory}]`) and waits for them all at once."
+  @doc "Declares several runs' subagents (`[{run_id, models, directory}]`), in one config write, and waits for them all."
   def put_runs(runs, timeout \\ 5_000) do
-    results = for {run_id, models, _directory} <- runs, do: put_run(run_id, models)
+    with :ok <- call({:put_runs, Map.new(runs, fn {id, models, _dir} -> {id, models} end)}) do
+      if GenServer.whereis(__MODULE__),
+        do: await_subagents(for({id, _, dir} <- runs, do: {id, dir}), timeout),
+        else: :ok
 
-    cond do
-      error = Enum.find(results, &(&1 != :ok)) ->
-        error
-
-      GenServer.whereis(__MODULE__) ->
-        await_subagents(for({id, _, dir} <- runs, do: {id, dir}), timeout)
-
-      true ->
-        :ok
+      :ok
     end
   end
-
-  @doc false
-  def await_subagents(run_id, directory, timeout),
-    do: await_subagents([{run_id, directory}], timeout)
 
   @doc false
   def await_subagents(runs, timeout) do
@@ -325,8 +315,8 @@ defmodule Conductor.OpenCode.Server do
   end
 
   @impl true
-  def handle_call({:put_run, run_id, models}, _from, state) do
-    runs = Map.put(state.runs, run_id, models)
+  def handle_call({:put_runs, new}, _from, state) do
+    runs = Map.merge(state.runs, new)
     if runs != state.runs, do: write(runs)
     {:reply, :ok, %{state | runs: runs}}
   end

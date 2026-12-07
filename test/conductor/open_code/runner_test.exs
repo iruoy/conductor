@@ -832,19 +832,20 @@ defmodule Conductor.OpenCode.RunnerTest do
     start_runner()
 
     assert {:ok,
-            [
-              %{"providerID" => "faux", "id" => "faux-1", "variants" => ["low", "high"]},
-              %{"id" => "faux-2"}
-            ]} =
-             Runner.models()
+            %{
+              "chat" => [
+                %{"providerID" => "faux", "id" => "faux-1", "variants" => ["low", "high"]},
+                %{"id" => "faux-2"}
+              ]
+            }} = Runner.models_by_type()
   end
 
   test "lists the models once opencode has loaded its plugins, which add providers" do
     Fake.update(&%{&1 | plugin_misses: 3})
     start_runner()
 
-    assert {:ok, [%{"id" => "faux-1"}, %{"id" => "faux-2"}]} = Runner.models()
-    assert {:ok, [%{"id" => "decider-1"}]} = Runner.decision_models()
+    assert {:ok, %{"chat" => [%{"id" => "faux-1"}, %{"id" => "faux-2"}], "decision" => [_]}} =
+             Runner.models_by_type()
   end
 
   test "lists the chat and the decision models with one request" do

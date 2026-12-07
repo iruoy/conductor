@@ -2,9 +2,11 @@ defmodule Conductor.OpenCode.Client do
   @moduledoc """
   The few routes of the opencode v2 HTTP API that Conductor uses, over `Req`.
 
-  Every call answers `{:ok, data}` (the `data` of the response body) or `{:error, reason}`. The server is the one
+  Every call answers `{:ok, data}` (the `data` of the response body) or `{:error, %Conductor.OpenCode.Error{}}`. The server is the one
   `Conductor.OpenCode.Server` starts; its URL and password come from `config :conductor, Conductor.OpenCode`.
   """
+
+  alias Conductor.OpenCode.Error
 
   def info, do: get("/api/info", [])
 
@@ -50,12 +52,9 @@ defmodule Conductor.OpenCode.Client do
   def remove_credential(credential),
     do: request(:delete, "/api/credential/#{segment(credential)}", [])
 
-  defp connect(integration, kind, attrs, directory) do
-    request(:post, "/api/integration/#{segment(integration)}/connect/#{kind}",
-      json: attrs,
-      params: [location: directory]
-    )
-  end
+  defp connect(integration, kind, attrs, directory),
+    do:
+      post("/api/integration/#{segment(integration)}/connect/#{kind}", attrs, location: directory)
 
   defp segment(id), do: URI.encode(to_string(id), &URI.char_unreserved?/1)
 
@@ -74,26 +73,13 @@ defmodule Conductor.OpenCode.Client do
   @page 200
 
   @doc "Every session on the server, oldest first, read a page at a time."
-  def sessions, do: sessions([], nil, [])
+  def sessions, do: sessions([])
 
   @doc "The sessions started from `parent` (its subagents), oldest first."
-  def child_sessions(parent), do: sessions([parentID: parent], nil, [])
+  def child_sessions(parent), do: sessions(parentID: parent)
 
-  defp sessions(filter, cursor, acc) do
-    params =
-      if cursor, do: [cursor: cursor, limit: @page], else: filter ++ [order: "asc", limit: @page]
-
-    case request(:get, "/api/session", params: params) do
-      {:ok, %{"data" => page} = body} ->
-        next = get_in(body, ["cursor", "next"])
-
-        if length(page) == @page and next not in [nil, cursor],
-          do: sessions(filter, next, acc ++ page),
-          else: {:ok, acc ++ page}
-
-      {:error, _} = error ->
-        error
-    end
+  defp sessions(filter) do
+    with {:ok, sessions, _cursor} <- pages("/api/session", filter, nil), do: {:ok, sessions}
   end
 
   def active_sessions, do: get("/api/session/active", [])
@@ -117,19 +103,23 @@ defmodule Conductor.OpenCode.Client do
   The messages after `cursor`, oldest first, and the cursor to pass next time for the ones after those. A `nil`
   cursor reads from the start. The cursor is opencode's own, opaque: it marks the last message read.
   """
-  def messages_after(session, cursor), do: messages_after(session, cursor, [])
+  def messages_after(session, cursor),
+    do: pages("/api/session/#{session}/message", [], cursor)
 
-  defp messages_after(session, cursor, acc) do
-    params = if cursor, do: [cursor: cursor, limit: @page], else: [order: "asc", limit: @page]
+  # A list read a page at a time, oldest first, by opencode's cursor rules: the first request says the order (and
+  # any filter), the next ones only the cursor of the last item read. Answers the items and that cursor.
+  defp pages(path, filter, cursor, acc \\ []) do
+    params =
+      if cursor, do: [cursor: cursor, limit: @page], else: filter ++ [order: "asc", limit: @page]
 
-    case request(:get, "/api/session/#{session}/message", params: params) do
+    case request(:get, path, params: params) do
       {:ok, %{"data" => page} = body} ->
-        acc = acc ++ page
+        acc = [page | acc]
         next = get_in(body, ["cursor", "next"]) || cursor
 
         if length(page) == @page and next != cursor,
-          do: messages_after(session, next, acc),
-          else: {:ok, acc, next}
+          do: pages(path, filter, next, acc),
+          else: {:ok, acc |> Enum.reverse() |> Enum.concat(), next}
 
       {:error, _} = error ->
         error
@@ -171,9 +161,6 @@ defmodule Conductor.OpenCode.Client do
   def password, do: Keyword.fetch!(config(), :password)
 
   defp get(path, params) do
-    {location, params} = Keyword.pop(params, :location)
-    params = if location, do: [{:location, location} | params], else: params
-
     case request(:get, path, params: params) do
       {:ok, %{"data" => data}} -> {:ok, data}
       other -> other
@@ -207,13 +194,13 @@ defmodule Conductor.OpenCode.Client do
 
       # opencode's own message when it gives one, the body otherwise.
       {:ok, %Req.Response{status: status, body: %{"message" => message}}} when is_binary(message) ->
-        {:error, "opencode HTTP #{status}: #{message}"}
+        {:error, %Error{status: status, message: message}}
 
       {:ok, %Req.Response{status: status, body: body}} ->
-        {:error, "opencode HTTP #{status}: #{inspect(body)}"}
+        {:error, %Error{status: status, message: inspect(body)}}
 
       {:error, exception} ->
-        {:error, Exception.message(exception)}
+        {:error, %Error{message: Exception.message(exception)}}
     end
   end
 

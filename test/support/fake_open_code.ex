@@ -38,7 +38,7 @@ defmodule Conductor.FakeOpenCode do
           # only the first model, as opencode's lacks the providers that plugins add.
           plugin_misses: Keyword.get(opts, :plugin_misses, 0),
           models: Keyword.get(opts, :models, default_models()),
-          integrations: Keyword.get(opts, :integrations, default_integrations()),
+          integrations: default_integrations(),
           # OAuth sign-ins under way: attempt id => %{integration, status}.
           attempts: %{},
           # How long a sign-in lasts, in milliseconds (opencode gives ten minutes).
@@ -196,8 +196,6 @@ defmodule Conductor.FakeOpenCode do
   end
 
   def put_forms(session, forms), do: update(&put_in(&1, [:forms, session], forms))
-
-  def set_decisions(reply), do: update(&%{&1 | decisions: reply})
 
   @doc """
   Ends a run's head execution: `completed` with the agent's `DONE`, `failed` with an execution failure (the
@@ -382,8 +380,8 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "GET", ["api", "session"], params) do
-    if get(&Map.get(&1, :list_fails, false)),
-      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+    if fails?(:list_fails),
+      do: unavailable(conn),
       else: page(conn, sessions(params["parentID"]), params)
   end
 
@@ -391,8 +389,8 @@ defmodule Conductor.FakeOpenCode do
     do: data(conn, Enum.map(get(&Map.get(&1, :agents, [])), &%{"id" => &1, "name" => &1}))
 
   defp respond(conn, "GET", ["api", "session", "active"], _) do
-    if get(&Map.get(&1, :active_fails, false)),
-      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+    if fails?(:active_fails),
+      do: unavailable(conn),
       else: data(conn, get(&Map.new(&1.active, fn sid -> {sid, %{"type" => "busy"}} end)))
   end
 
@@ -410,8 +408,8 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "PATCH", ["api", "session", sid], body) do
-    if get(&Map.get(&1, :update_fails, false)) do
-      conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"})
+    if fails?(:update_fails) do
+      unavailable(conn)
     else
       update(&update_in(&1.sessions[sid], fn s -> Map.merge(s || %{}, body) end))
       data(conn, get(& &1.sessions[sid]))
@@ -420,16 +418,16 @@ defmodule Conductor.FakeOpenCode do
 
   defp respond(conn, "GET", ["api", "session", sid, "message"], params) do
     # `:messages_fail` fails every read; `:pages_fail` only the reads after a cursor.
-    if get(&Map.get(&1, :messages_fail, false)) or
-         (params["cursor"] && get(&Map.get(&1, :pages_fail, false))),
-       do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+    if fails?(:messages_fail) or
+         (params["cursor"] && fails?(:pages_fail)),
+       do: unavailable(conn),
        else: message_page(conn, sid, params)
   end
 
   defp respond(conn, "GET", ["api", "session", sid, "message", id], _) do
     cond do
-      get(&Map.get(&1, :message_fails, false)) ->
-        conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"})
+      fails?(:message_fails) ->
+        unavailable(conn)
 
       message = Enum.find(messages(sid), &(&1["id"] == id)) ->
         data(conn, message)
@@ -440,8 +438,8 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "GET", ["api", "session", sid, "form"], _) do
-    if get(&Map.get(&1, :forms_fail, false)),
-      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+    if fails?(:forms_fail),
+      do: unavailable(conn),
       else: data(conn, forms(sid))
   end
 
@@ -463,14 +461,14 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "POST", ["api", "session", sid, "prompt"], body) do
-    if get(&Map.get(&1, :prompt_fails, false)),
-      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+    if fails?(:prompt_fails),
+      do: unavailable(conn),
       else: prompt(conn, sid, body)
   end
 
   defp respond(conn, "POST", ["api", "session", sid, "interrupt"], _) do
-    if get(&Map.get(&1, :interrupt_fails, false)),
-      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+    if fails?(:interrupt_fails),
+      do: unavailable(conn),
       else: interrupt(conn, sid)
   end
 
@@ -572,6 +570,12 @@ defmodule Conductor.FakeOpenCode do
   defp respond(conn, _method, _path, _body), do: not_found(conn)
 
   # One page of a session's messages, by opencode's cursor rules.
+  defp unavailable(conn),
+    do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"})
+
+  # A switch a test turns on to make a route fail.
+  defp fails?(key), do: get(&Map.get(&1, key, false))
+
   defp message_page(conn, sid, params), do: page(conn, messages(sid), params)
 
   # A page of `list` (oldest first), as opencode pages its lists: `order` and `limit`, then the `cursor.next` of

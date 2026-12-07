@@ -470,7 +470,7 @@ defmodule ConductorWeb.DashboardLive do
         {:noreply, put_flash(socket, :info, "Queued #{run.id}")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Cannot retry: #{reason_text(reason)}")}
+        {:noreply, put_flash(socket, :error, "Cannot retry: #{Reason.text(reason)}")}
     end
   end
 
@@ -480,7 +480,7 @@ defmodule ConductorWeb.DashboardLive do
         {:noreply, put_flash(socket, :info, "Aborting #{id}")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Cannot abort: #{reason_text(reason)}")}
+        {:noreply, put_flash(socket, :error, "Cannot abort: #{Reason.text(reason)}")}
     end
   end
 
@@ -567,11 +567,7 @@ defmodule ConductorWeb.DashboardLive do
         reduce: socket do
       socket ->
         parts = message["content"] || []
-
-        text =
-          for(%{"type" => "text", "text" => text} <- parts, do: text)
-          |> Enum.join("\n")
-          |> String.trim()
+        text = parts |> Conductor.OpenCode.Feed.text() |> String.trim()
 
         socket =
           socket
@@ -585,7 +581,7 @@ defmodule ConductorWeb.DashboardLive do
             log(
               socket,
               role,
-              "#{name} #{clip(call_summary(input), 200)}",
+              "#{name} #{clip(tool_call(name, input), 200)}",
               "text-base-content/70"
             )
         end
@@ -604,13 +600,6 @@ defmodule ConductorWeb.DashboardLive do
   end
 
   defp clip(text, max), do: String.slice(text, 0, max)
-
-  defp call_summary(%{"command" => command}) when is_binary(command), do: command
-  defp call_summary(%{"path" => path}) when is_binary(path), do: path
-  defp call_summary(%{"pattern" => pattern}) when is_binary(pattern), do: pattern
-  defp call_summary(%{"description" => description}) when is_binary(description), do: description
-  defp call_summary(input) when is_map(input) and input != %{}, do: JSON.encode!(input)
-  defp call_summary(_input), do: ""
 
   # A retry is logged once, when its message first shows it (in an update: a snapshot is history).
   defp log_retry(socket, conversation, role, %{"type" => "update", "messages" => messages})
@@ -730,8 +719,4 @@ defmodule ConductorWeb.DashboardLive do
 
   defp unit(1, name), do: name
   defp unit(n, name), do: "#{n} #{name}s"
-
-  # A reason worded for people as it is, any other as Elixir shows it.
-  defp reason_text(reason) when is_binary(reason), do: reason
-  defp reason_text(reason), do: inspect(reason)
 end

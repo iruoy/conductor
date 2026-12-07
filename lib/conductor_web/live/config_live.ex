@@ -532,7 +532,7 @@ defmodule ConductorWeb.ConfigLive do
             {:noreply,
              socket
              |> assign(connect_form: form)
-             |> put_flash(:error, "Could not connect #{name}: #{reason}")}
+             |> put_flash(:error, "Could not connect #{name}: #{Reason.text(reason)}")}
         end
 
       _ ->
@@ -556,7 +556,8 @@ defmodule ConductorWeb.ConfigLive do
         {:noreply, socket}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "The sign-in did not go through: #{reason}")}
+        {:noreply,
+         put_flash(socket, :error, "The sign-in did not go through: #{Reason.text(reason)}")}
     end
   end
 
@@ -575,7 +576,8 @@ defmodule ConductorWeb.ConfigLive do
          socket |> load_integrations() |> load_models() |> put_flash(:info, "Login removed")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Could not remove the login: #{reason}")}
+        {:noreply,
+         put_flash(socket, :error, "Could not remove the login: #{Reason.text(reason)}")}
     end
   end
 
@@ -691,7 +693,7 @@ defmodule ConductorWeb.ConfigLive do
           {:noreply,
            socket
            |> assign(attempt: nil)
-           |> put_flash(:error, "Signing in to #{attempt.name} expired: #{reason}")}
+           |> put_flash(:error, "Signing in to #{attempt.name} expired: #{Reason.text(reason)}")}
         else
           {:noreply, poll_again(socket)}
         end
@@ -800,15 +802,10 @@ defmodule ConductorWeb.ConfigLive do
   defp decode_models(choices) do
     models =
       for {role, choice} <- choices, into: %{} do
-        value = choice["model"] || ""
-
         model =
-          case String.split(value, "/", parts: 2) do
-            [provider, id] ->
-              %{"providerID" => provider, "id" => id, "variant" => choice["variant"]}
-
-            _ ->
-              %{}
+          case decode_model(choice["model"]) do
+            nil -> %{}
+            model -> Map.put(model, "variant", choice["variant"])
           end
 
         {role, model}
@@ -907,14 +904,14 @@ defmodule ConductorWeb.ConfigLive do
           assign(socket, models: models, decision_models: decision_models, models_error: nil)
 
         {:error, reason} ->
-          assign(socket, models_error: inspect(reason))
+          assign(socket, models_error: Reason.text(reason))
       end
     else
       socket
     end
   end
 
-  defp model_value(%{"providerID" => provider, "id" => id}), do: "#{provider}/#{id}"
+  defp model_value(%{"providerID" => _, "id" => _} = model), do: model_id(model)
   defp model_value(_), do: nil
 
   defp model_options(models, saved) do

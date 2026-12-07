@@ -7,7 +7,7 @@ defmodule Conductor.Classification do
   name a decision model (`classifier_model`, chosen on `/config`). See `docs/complexity-classifier.md`.
   """
   alias Conductor.{Config, Prompt, Runs}
-  alias Conductor.OpenCode.{Client, Server}
+  alias Conductor.OpenCode.{Client, Error, Server}
 
   @timeout 7_000
 
@@ -22,7 +22,7 @@ defmodule Conductor.Classification do
 
   def persist(run, decide) do
     snapshot = run.issue_snapshot || %{}
-    issues = [snapshot | snapshot["subtasks"] || []]
+    issues = Conductor.Runs.Run.issues(run)
     unsized = Enum.reject(issues, &sized?/1)
     model = model()
 
@@ -80,7 +80,7 @@ defmodule Conductor.Classification do
   # "not found" (anomalyco/opencode#67008). The next one, moments later, is answered.
   defp decide(request, tries) do
     case Client.decisions(request, Server.data_dir()) do
-      {:error, "opencode HTTP 404" <> _} when tries > 1 ->
+      {:error, %Error{status: 404}} when tries > 1 ->
         Process.sleep(500)
         decide(request, tries - 1)
 

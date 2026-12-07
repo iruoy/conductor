@@ -125,7 +125,7 @@ defmodule ConductorWeb.OpenCodeMCP do
         end
 
       # The run's own issue is closed by its pull request, once that is merged.
-      subtask? = number != (run.issue_snapshot || %{})["number"]
+      subtask? = number != GitHub.number(run.issue_key)
 
       if subtask? and String.downcase(status) == String.downcase(project.done_status || "") do
         with :ok <- GitHub.close_issue(project.repo, number),
@@ -153,9 +153,7 @@ defmodule ConductorWeb.OpenCodeMCP do
 
   # Only the run's own issue and its sub-issues: the agent has no business with the rest of the project.
   defp in_run(run, number) do
-    snapshot = run.issue_snapshot || %{}
-
-    if Enum.any?([snapshot | snapshot["subtasks"] || []], &(&1["number"] == number)),
+    if Enum.any?(Conductor.Runs.Run.issues(run), &(&1["number"] == number)),
       do: :ok,
       else: {:error, "##{number} is not the issue of this run or one of its sub-issues"}
   end

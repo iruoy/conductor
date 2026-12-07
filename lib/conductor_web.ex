@@ -40,6 +40,7 @@ defmodule ConductorWeb do
 
       alias Phoenix.LiveView.JS
       alias ConductorWeb.Layouts
+      alias Conductor.Reason
 
       unquote(verified_routes())
     end

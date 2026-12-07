@@ -90,23 +90,20 @@ defmodule Conductor.Poller do
     for run <- Runs.list_by_status([:completed]),
         not is_nil(run.pr_url),
         {:error, reason} <- [Coordinator.sync_review(run.id)] do
-      "#{run.id} PR: #{reason_text(reason)}"
+      "#{run.id} PR: #{Conductor.Reason.text(reason)}"
     end
   end
 
   defp poll_safely(project) do
     case poll_project(project) do
       :ok -> nil
-      {:error, reason} -> "#{project.repo.name}: #{reason_text(reason)}"
+      {:error, reason} -> "#{project.repo.name}: #{Conductor.Reason.text(reason)}"
     end
   rescue
     error ->
       Logger.error("poller: #{project.repo.name}: #{Exception.message(error)}")
       "#{project.repo.name}: #{Exception.message(error)}"
   end
-
-  defp reason_text(reason) when is_binary(reason), do: reason
-  defp reason_text(reason), do: inspect(reason)
 
   defp poll_project(project) do
     case GitHub.pickup(project) do

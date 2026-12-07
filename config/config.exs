@@ -56,10 +56,9 @@ config :spark,
     "Ash.Domain": [section_order: [:resources, :policies, :authorization, :domain, :execution]]
   ]
 
-# Conductor's opencode server (`Conductor.OpenCode.Server`); runtime.exs sets its password and MCP token.
-config :conductor, Conductor.OpenCode,
-  url: "http://127.0.0.1:4096",
-  data_dir: Path.expand("../data/opencode", __DIR__)
+# Conductor's opencode server (`Conductor.OpenCode.Server`); runtime.exs sets its password, MCP token and data
+# directory.
+config :conductor, Conductor.OpenCode, url: "http://127.0.0.1:4096"
 
 config :conductor, Conductor.Poller, interval: 60_000
 

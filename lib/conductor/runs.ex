@@ -471,10 +471,15 @@ defmodule Conductor.Runs do
       end
     end
 
+    open = for %Question{answered_at: nil, qid: qid} <- list_questions(run_id), do: qid
+    withdraw_questions(run_id, Enum.reject(open, &MapSet.member?(known, &1)))
+  end
+
+  @doc "Withdraws the open questions of a run among `qids`; answered ones stay."
+  def withdraw_questions(run_id, qids) do
     for %Question{answered_at: nil, qid: qid} = question <- list_questions(run_id),
-        not MapSet.member?(known, qid) do
-      withdraw_question(question)
-    end
+        qid in qids,
+        do: withdraw_question(question)
 
     :ok
   end

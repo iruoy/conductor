@@ -24,6 +24,7 @@ defmodule ConductorWeb.RunComponents do
 
   use Phoenix.Component
   import ConductorWeb.CoreComponents, only: [icon: 1]
+  alias Conductor.OpenCode.Feed
 
   attr :status, :atom, required: true, doc: "a `Conductor.Runs.Run` status"
   attr :id, :string, default: nil
@@ -139,27 +140,33 @@ defmodule ConductorWeb.RunComponents do
   `add_entry/4`).
   """
   def transcript(conversation, role, events) do
-    Enum.reduce(events, {[], transcript_state(conversation, role)}, fn event, {items, state} ->
-      case add_entry(state, event.entry, event.kind, event.payload) do
-        {:ok, state, ops} -> {apply_ops(items, ops), state}
-        # A stored transcript has each message once, so nothing it holds was folded before.
-        :reload -> {items, state}
-      end
-    end)
+    # The items by id, and their ids newest first: an insert or delete is then not a walk through every item.
+    {order, by_id, state} =
+      Enum.reduce(events, {[], %{}, transcript_state(conversation, role)}, fn
+        event, {order, by_id, state} ->
+          case add_entry(state, event.entry, event.kind, event.payload) do
+            {:ok, state, ops} ->
+              {order, by_id} = Enum.reduce(ops, {order, by_id}, &apply_op/2)
+              {order, by_id, state}
+
+            # A stored transcript has each message once, so nothing it holds was folded before.
+            :reload ->
+              {order, by_id, state}
+          end
+      end)
+
+    # An id inserted again after a delete went to the end, as it would have in a list: its latest place counts.
+    items = order |> Enum.uniq() |> Enum.reverse() |> Enum.flat_map(&List.wrap(by_id[&1]))
+    {items, state}
   end
 
-  defp apply_ops(items, ops) do
-    Enum.reduce(ops, items, fn
-      {:insert, item}, items ->
-        case Enum.find_index(items, &(&1.id == item.id)) do
-          nil -> items ++ [item]
-          index -> List.replace_at(items, index, item)
-        end
-
-      {:delete, id}, items ->
-        Enum.reject(items, &(&1.id == id))
-    end)
+  # An insert of a known id changes the item where it is; a new one (or one deleted before) goes at the end.
+  defp apply_op({:insert, item}, {order, by_id}) do
+    order = if Map.has_key?(by_id, item.id), do: order, else: [item.id | order]
+    {order, Map.put(by_id, item.id, item)}
   end
+
+  defp apply_op({:delete, id}, {order, by_id}), do: {order, Map.delete(by_id, id)}
 
   @doc """
   Takes one entry of the conversation, new or changed: `{:ok, state, ops}` with the stream operations that show
@@ -789,7 +796,7 @@ defmodule ConductorWeb.RunComponents do
     state = part["state"] || %{}
     status = state["status"]
     args = if is_map(state["input"]), do: state["input"], else: %{}
-    result = content_text(state["content"])
+    result = Feed.text(state["content"])
     error = get_in(state, ["error", "message"])
     exit_code = if name == "shell" and status == "completed", do: shell_exit(state)
 
@@ -876,7 +883,7 @@ defmodule ConductorWeb.RunComponents do
         code
 
       _ ->
-        case Regex.run(~r/(?:\A|\n)Exit code: (-?\d+)\s*\z/, content_text(state["content"])) do
+        case Regex.run(~r/(?:\A|\n)Exit code: (-?\d+)\s*\z/, Feed.text(state["content"])) do
           [_, code] -> String.to_integer(code)
           nil -> 0
         end
@@ -907,15 +914,6 @@ defmodule ConductorWeb.RunComponents do
   end
 
   defp tool_duration(_time), do: nil
-
-  defp content_text(content) when is_list(content) do
-    content
-    |> Enum.filter(&(&1["type"] == "text" and is_binary(&1["text"])))
-    |> Enum.map_join("\n", & &1["text"])
-  end
-
-  defp content_text(text) when is_binary(text), do: text
-  defp content_text(_content), do: ""
 
   # ─── Prompt ─────────────────────────────────────────────────────────────
 
@@ -1372,25 +1370,10 @@ defmodule ConductorWeb.RunComponents do
   @doc "The start of a text, at most `max` bytes of it and only whole characters, marked when there was more."
   def truncate(nil, _), do: ""
   def truncate(text, max) when byte_size(text) <= max, do: text
-  def truncate(text, max), do: whole_end(binary_part(text, 0, max), 3) <> "\n… (truncated)"
+  def truncate(text, max), do: Conductor.Text.first_bytes(text, max) <> "\n… (truncated)"
 
   @doc "The end of a text, as output that is still coming in shows: its last `max` bytes, from a whole character."
   def tail_text(nil, _), do: ""
   def tail_text(text, max) when byte_size(text) <= max, do: text
-
-  def tail_text(text, max),
-    do: "… (truncated)\n" <> whole_start(binary_part(text, byte_size(text) - max, max))
-
-  # A byte cut can split a character, and text that is not valid UTF-8 cannot be sent to the page: the bytes of a
-  # character cut off at the end (at most three) or at the start (continuation bytes) go.
-  defp whole_end(text, 0), do: text
-
-  defp whole_end(text, tries) do
-    if text == "" or String.valid?(text),
-      do: text,
-      else: whole_end(binary_part(text, 0, byte_size(text) - 1), tries - 1)
-  end
-
-  defp whole_start(<<byte, rest::binary>>) when byte in 0x80..0xBF, do: whole_start(rest)
-  defp whole_start(text), do: text
+  def tail_text(text, max), do: "… (truncated)\n" <> Conductor.Text.last_bytes(text, max)
 end

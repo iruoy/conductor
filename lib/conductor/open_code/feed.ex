@@ -42,10 +42,7 @@ defmodule Conductor.OpenCode.Feed do
     |> Enum.take_while(&(&1["type"] not in ["user", "idle"]))
     |> Enum.find_value(fn
       %{"type" => "assistant", "content" => content} ->
-        text =
-          (content || [])
-          |> Enum.filter(&(&1["type"] == "text"))
-          |> Enum.map_join("\n", &(&1["text"] || ""))
+        text = text(content)
 
         if String.trim(text) != "", do: text
 
@@ -53,6 +50,16 @@ defmodule Conductor.OpenCode.Feed do
         nil
     end)
   end
+
+  @doc "The text parts of a message's content (or a tool result's), one per line."
+  def text(content) when is_list(content) do
+    content
+    |> Enum.filter(&(&1["type"] == "text" and is_binary(&1["text"])))
+    |> Enum.map_join("\n", & &1["text"])
+  end
+
+  def text(text) when is_binary(text), do: text
+  def text(_content), do: ""
 
   @doc "The id of the session's last assistant message, or `nil`."
   def last_answer_id(messages) do

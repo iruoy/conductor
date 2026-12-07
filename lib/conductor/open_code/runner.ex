@@ -40,7 +40,7 @@ defmodule Conductor.OpenCode.Runner do
   use GenServer
   require Logger
 
-  alias Conductor.OpenCode.{Client, Feed, Server}
+  alias Conductor.OpenCode.{Client, Error, Feed, Server}
   alias Conductor.Runs
 
   @live_interval 200
@@ -76,21 +76,10 @@ defmodule Conductor.OpenCode.Runner do
   def runs, do: call(:runs)
 
   @doc """
-  The chat models opencode can use, as `%{"providerID", "id", "name", "variants" => [variant id]}`, by provider
-  and name. Variants are a model's reasoning settings (`low`, `high`, ...), chosen per role in the settings.
-  """
-  def models, do: with({:ok, by_type} <- catalog(["chat"]), do: {:ok, by_type["chat"]})
-
-  @doc """
-  The decision models opencode can use, for size suggestions, in the same shape (decision models have no variants).
-  opencode lists them only when asked for them by type.
-  """
-  def decision_models,
-    do: with({:ok, by_type} <- catalog(["chat", "decision"]), do: {:ok, by_type["decision"]})
-
-  @doc """
-  The chat and the decision models at once, as `%{"chat" => models, "decision" => models}`: one wait for opencode
-  and one request, for a caller that shows both.
+  The models opencode can use, as `%{"chat" => models, "decision" => models}`, each model
+  `%{"providerID", "id", "name", "variants" => [variant id]}`, by provider and name. Variants are a chat model's
+  reasoning settings (`low`, `high`, ...), chosen per role in the settings; decision models (for size suggestions)
+  have none, and opencode lists them only when asked for them by type.
   """
   def models_by_type, do: catalog(["chat", "decision"])
 
@@ -164,7 +153,8 @@ defmodule Conductor.OpenCode.Runner do
   #
   # runs:     run_id => %{head, cwd, models, status, settled, aborted, questions: %{qid => question}, sessions,
   #           stopped: the sessions an abort interrupted, which stay so until told to go on}
-  # sessions: session id => %{run_id, role, sent: %{open message id => hash}, cursor, open, attached, live, shells}
+  # sessions: session id => %{run_id, role, listed: whether its subagents are known, sent: %{open message id => hash},
+  #           cursor, open, attached, live, shells}
   #           (`cursor`: opencode's cursor after the last message read; `open`: ids of messages that may still change)
   # stream:   pid of the event stream, every session's events
 
@@ -177,8 +167,6 @@ defmodule Conductor.OpenCode.Runner do
       sessions: %{},
       stream: nil,
       timers: %{},
-      # Sessions whose subagents could not be listed: the run they are part of may have more sessions.
-      unlisted: MapSet.new(),
       forward_to: Keyword.get(opts, :forward_to)
     }
 
@@ -274,7 +262,7 @@ defmodule Conductor.OpenCode.Runner do
     with %{} = run <- state.runs[run_id] || {:error, :unknown_run},
          true <- run.status == :settled || {:error, :not_settled},
          {:ok, prompt} <- resume_prompt(run, id, text),
-         :ok <- declare(run_id, run.models, run.cwd),
+         :ok <- Server.put_run(run_id, run.models, run.cwd),
          {:ok, _} <- prompt_or_drop(run_id, run.head, prompt) do
       run = %{
         run
@@ -339,30 +327,22 @@ defmodule Conductor.OpenCode.Runner do
       metadata: %{"conductor" => metadata(run_id, run)}
     }
 
-    with :ok <- declare(run_id, models, cwd),
+    # The subagents are declared before a prompt that may give them work.
+
+    with :ok <- Server.put_run(run_id, models, cwd),
          {:ok, _} <- Client.create_session(attrs),
          {:ok, _} <- Client.prompt(head, %{id: "msg_start" <> hex(run_id), text: prompt}) do
       state = state |> put_run(run_id, run) |> track_session(head, run_id, "head")
       Runs.set_run_state(run_id, :running)
 
       # The session may be one a start before a restart made, which finished meanwhile: nothing else would decide it.
-      # Its subagents may still work, so evaluate lists them first, as it does for a listing that failed.
-      state = %{state | unlisted: MapSet.put(state.unlisted, head)}
+      # Its subagents may still work: it is tracked as not listed yet, so evaluate lists them first.
       {{:ok, :running}, state |> refresh(head) |> evaluate(run_id)}
     else
       {:error, _} = error ->
         # The run's subagents were declared for it; a run that does not start has no use for them.
         Server.drop_run(run_id)
         {error, state}
-    end
-  end
-
-  # Declares the run's subagents, before a prompt that may give them work. opencode not having them yet does not
-  # keep the run from going on: the head can still do the work itself.
-  defp declare(run_id, models, cwd) do
-    case Server.put_run(run_id, models, cwd) do
-      {:error, :timeout} -> :ok
-      other -> other
     end
   end
 
@@ -392,10 +372,7 @@ defmodule Conductor.OpenCode.Runner do
   defp withdraw_open_questions(run_id, questions) do
     {open, answered} = Map.split_with(questions, fn {_, q} -> !q["answered"] end)
 
-    for %{answered_at: nil, qid: qid} = question <- Runs.list_questions(run_id),
-        Map.has_key?(open, qid),
-        do: Runs.withdraw_question(question)
-
+    Runs.withdraw_questions(run_id, Map.keys(open))
     answered
   end
 
@@ -544,8 +521,16 @@ defmodule Conductor.OpenCode.Runner do
 
   defp info(_message, state), do: {:noreply, state}
 
-  # Reads every open run again, for the events the stream did not carry.
+  # Reads every open run again, for the events the stream did not carry: subagents may have started meanwhile, so
+  # every session of an open run is listed again.
   defp catch_up(state) do
+    state =
+      for {_run_id, %{status: status} = run} <- state.runs,
+          status != :settled,
+          sid <- run.sessions,
+          reduce: state,
+          do: (state -> update_session(state, sid, &%{&1 | listed: false}))
+
     state = adopt_children(state)
 
     Enum.reduce(state.runs, state, fn
@@ -564,32 +549,20 @@ defmodule Conductor.OpenCode.Runner do
          %{run_id: run_id} <- state.sessions[parent],
          sid = data["sessionID"],
          nil <- state.sessions[sid] do
-      run = state.runs[run_id]
-
+      # Its own subagents will come as events too.
       state
-      |> put_run(run_id, %{run | sessions: run.sessions ++ [sid]})
-      |> track_session(sid, run_id, "sub:" <> (data["title"] || data["agent"] || sid))
+      |> add_child(run_id, Map.put(data, "id", sid), true)
       |> refresh(sid)
     else
       _ -> state
     end
   end
 
-  defp handle_event(%{"type" => "session.text.delta", "data" => data}, state),
-    do:
-      live(
-        state,
-        data["sessionID"],
-        &stream(&1, data["assistantMessageID"], "text", data["delta"])
-      )
-
-  defp handle_event(%{"type" => "session.reasoning.delta", "data" => data}, state),
-    do:
-      live(
-        state,
-        data["sessionID"],
-        &stream(&1, data["assistantMessageID"], "reasoning", data["delta"])
-      )
+  defp handle_event(%{"type" => "session." <> kind = type, "data" => data}, state)
+       when type in ~w(session.text.delta session.reasoning.delta) do
+    part = String.trim_trailing(kind, ".delta")
+    live(state, data["sessionID"], &stream(&1, data["assistantMessageID"], part, data["delta"]))
+  end
 
   # A call shows as running in its message; a shell command's output comes from the shell while it runs.
   defp handle_event(%{"type" => "session.tool.called", "data" => data}, state),
@@ -683,23 +656,9 @@ defmodule Conductor.OpenCode.Runner do
         run = state.runs[run_id]
         qid = form["id"]
 
-        if Map.has_key?(run.questions, qid) or run.status == :settled do
-          state
-        else
-          text = Feed.form_text(form)
-          question = %{"text" => text, "answered" => false, "form" => form, "session" => sid}
-
-          run = %{
-            run
-            | status: :waiting_for_input,
-              questions: Map.put(run.questions, qid, question)
-          }
-
-          state = save(state, run_id, run)
-          Runs.upsert_question(run_id, qid, text, form)
-          Runs.set_run_state(run_id, :waiting_for_input)
-          state
-        end
+        if run.status == :settled,
+          do: state,
+          else: open_question(state, run_id, qid, Feed.form_text(form), sid, form)
       end)
     else
       # The form event may have been the only sign of the question: look again later.
@@ -724,7 +683,7 @@ defmodule Conductor.OpenCode.Runner do
       true ->
         state = list_again(state, run_id, run)
 
-        if Enum.any?(state.runs[run_id].sessions, &MapSet.member?(state.unlisted, &1)) do
+        if unlisted(state, state.runs[run_id]) != [] do
           state
           |> resume_interrupted_head(run_id)
           |> schedule({:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
@@ -739,7 +698,7 @@ defmodule Conductor.OpenCode.Runner do
   # abort would not interrupt it.
   # Subagents found this way are read like those catch-up finds: their messages, and the questions they wait on.
   defp list_again(state, run_id, run) do
-    state = adopt_children(state, Enum.filter(run.sessions, &MapSet.member?(state.unlisted, &1)))
+    state = adopt_children(state, unlisted(state, run))
 
     (state.runs[run_id].sessions -- run.sessions)
     |> Enum.reduce(state, &(&2 |> refresh(&1) |> collect_forms(&1)))
@@ -866,16 +825,25 @@ defmodule Conductor.OpenCode.Runner do
 
   defp end_question(state, run_id, message_id, text) do
     qid = "end:" <> (message_id || "none")
+    question = "The agent stopped without DONE or FAILED. Its last message:\n\n#{text}"
+    open_question(state, run_id, qid, question, state.runs[run_id].head)
+  end
+
+  # A question the run waits on: an opencode form a session asked, or Conductor's own (no form). One already asked
+  # is left as it is.
+  defp open_question(state, run_id, qid, text, session, form \\ nil) do
     run = state.runs[run_id]
 
     if Map.has_key?(run.questions, qid) do
       state
     else
-      question_text = "The agent stopped without DONE or FAILED. Its last message:\n\n#{text}"
-      question = %{"text" => question_text, "answered" => false, "session" => run.head}
+      question =
+        %{"text" => text, "answered" => false, "session" => session}
+        |> then(&if(form, do: Map.put(&1, "form", form), else: &1))
+
       run = %{run | status: :waiting_for_input, questions: Map.put(run.questions, qid, question)}
       state = save(state, run_id, run)
-      Runs.upsert_question(run_id, qid, question_text)
+      Runs.upsert_question(run_id, qid, text, form)
       Runs.set_run_state(run_id, :waiting_for_input)
       state
     end
@@ -883,7 +851,6 @@ defmodule Conductor.OpenCode.Runner do
 
   defp settle(state, run_id, settled) do
     run = %{state.runs[run_id] | status: :settled, settled: settled}
-    state = %{state | unlisted: MapSet.difference(state.unlisted, MapSet.new(run.sessions))}
     state = save(state, run_id, run)
     Server.drop_run(run_id)
     notify(state, {:run_settled, run_id, settled})
@@ -918,7 +885,6 @@ defmodule Conductor.OpenCode.Runner do
         heads
         |> Enum.reject(&Map.has_key?(state.runs, &1["metadata"]["conductor"]["run_id"]))
         |> Enum.reduce(state, &recover_head(&2, &1, sessions))
-        |> adopt_children()
         |> then(fn state ->
           # The subagents of every open run are declared, and waited for, at once: one by one, many runs would
           # keep the runner from answering for longer than its callers wait.
@@ -957,11 +923,6 @@ defmodule Conductor.OpenCode.Runner do
     meta = session["metadata"]["conductor"]
     run_id = meta["run_id"]
 
-    children =
-      sessions
-      |> Enum.filter(&(&1["parentID"] == session["id"]))
-      |> Enum.sort_by(&get_in(&1, ["time", "created"]))
-
     run = %{
       head: session["id"],
       cwd: get_in(session, ["location", "directory"]),
@@ -971,25 +932,43 @@ defmodule Conductor.OpenCode.Runner do
       aborted: meta["aborted"] || false,
       stopped: meta["stopped"] || [],
       questions: meta["questions"] || %{},
-      sessions: [session["id"] | Enum.map(children, & &1["id"])]
+      sessions: [session["id"]]
     }
 
-    state = state |> put_run(run_id, run) |> track_session(run.head, run_id, "head")
-
-    Enum.reduce(children, state, fn child, state ->
-      # Named as `session.created` and `adopt_children/1` name it, so its role is the same after a restart.
-      role = "sub:" <> (child["title"] || child["agent"] || child["id"])
-      track_session(state, child["id"], run_id, role)
-    end)
+    # The listing has every subagent of the run, theirs too: each session is listed with it.
+    state = state |> put_run(run_id, run) |> track_session(run.head, run_id, "head", true)
+    Enum.reduce(descendants(sessions, run.head), state, &add_child(&2, run_id, &1, true))
   end
 
-  # Tracks the subagent sessions of open runs that the runner missed the `session.created` event of: the children
-  # of each of their sessions, and theirs in turn. Settled runs are not asked about.
+  # The sessions started from `parent`, and from those in turn, each before its own, oldest first.
+  defp descendants(sessions, parent) do
+    sessions
+    |> Enum.filter(&(&1["parentID"] == parent))
+    |> Enum.sort_by(&get_in(&1, ["time", "created"]))
+    |> Enum.flat_map(&[&1 | descendants(sessions, &1["id"])])
+  end
+
+  # A subagent session of a run, named by its title (or agent) as the subagent tool names it, so its role is the
+  # same however the runner learns of it. `listed` says whether its own subagents are known.
+  defp add_child(state, run_id, %{"id" => sid} = session, listed) do
+    run = state.runs[run_id]
+    role = "sub:" <> (session["title"] || session["agent"] || sid)
+
+    state
+    |> put_run(run_id, %{run | sessions: run.sessions ++ [sid]})
+    |> track_session(sid, run_id, role, listed)
+  end
+
+  # The sessions of a run whose subagents are not known: the run may have more sessions than it tracks.
+  defp unlisted(state, run), do: Enum.reject(run.sessions, &state.sessions[&1].listed)
+
+  # Lists the subagents of the open runs' sessions not listed yet, and theirs in turn: the sessions the runner
+  # missed the `session.created` event of. Settled runs are not asked about.
   defp adopt_children(state) do
     parents =
       for {_run_id, %{status: status} = run} <- state.runs,
           status != :settled,
-          sid <- run.sessions,
+          sid <- unlisted(state, run),
           do: sid
 
     adopt_children(state, parents)
@@ -1004,15 +983,10 @@ defmodule Conductor.OpenCode.Runner do
         new = Enum.reject(children, &Map.has_key?(state.sessions, &1["id"]))
 
         state =
-          Enum.reduce(new, state, fn %{"id" => sid} = s, state ->
-            run = state.runs[run_id]
+          new
+          |> Enum.reduce(state, &add_child(&2, run_id, &1, false))
+          |> update_session(parent, &%{&1 | listed: true})
 
-            state
-            |> put_run(run_id, %{run | sessions: run.sessions ++ [sid]})
-            |> track_session(sid, run_id, "sub:" <> (s["title"] || s["agent"] || sid))
-          end)
-
-        state = %{state | unlisted: MapSet.delete(state.unlisted, parent)}
         adopt_children(state, rest ++ Enum.map(new, & &1["id"]))
 
       {:error, reason} ->
@@ -1020,7 +994,7 @@ defmodule Conductor.OpenCode.Runner do
           "opencode runner could not list the subagents of #{parent}: #{inspect(reason)}"
         )
 
-        adopt_children(%{state | unlisted: MapSet.put(state.unlisted, parent)}, rest)
+        adopt_children(state, rest)
     end
   end
 
@@ -1110,9 +1084,7 @@ defmodule Conductor.OpenCode.Runner do
       open? = Enum.any?(questions, fn {_, q} -> !q["answered"] end)
       status = if run.status == :waiting_for_input and not open?, do: :running, else: run.status
 
-      for %{answered_at: nil, qid: qid} = question <- Runs.list_questions(run_id),
-          Map.has_key?(run.questions, qid) and not Map.has_key?(questions, qid),
-          do: Runs.withdraw_question(question)
+      Runs.withdraw_questions(run_id, Map.keys(run.questions) -- Map.keys(questions))
 
       if status == :running and run.status != :running, do: Runs.set_run_state(run_id, :running)
       save(state, run_id, %{run | questions: questions, status: status})
@@ -1130,10 +1102,11 @@ defmodule Conductor.OpenCode.Runner do
 
   # ─── Feeds ───────────────────────────────────────────────────────────────
 
-  defp track_session(state, sid, run_id, role) do
+  defp track_session(state, sid, run_id, role, listed \\ false) do
     session = %{
       run_id: run_id,
       role: role,
+      listed: listed,
       sent: %{},
       cursor: nil,
       open: [],
@@ -1214,7 +1187,7 @@ defmodule Conductor.OpenCode.Runner do
     |> Enum.reduce({[], [], []}, fn id, {read, retry, gone} ->
       case Client.message(sid, id) do
         {:ok, message} -> {read ++ [message], retry, gone}
-        {:error, "opencode HTTP 404" <> _} -> {read, retry, gone ++ [id]}
+        {:error, %Error{status: 404}} -> {read, retry, gone ++ [id]}
         {:error, _} -> {read, retry ++ [id], gone}
       end
     end)
@@ -1281,7 +1254,8 @@ defmodule Conductor.OpenCode.Runner do
               |> update_session(sid, &put_in(&1.shells[call_id].cursor, next))
               |> live(sid, fn live ->
                 previous = live["output"][call_id] || ""
-                %{live | "output" => Map.put(live["output"], call_id, tail(previous <> output))}
+                output = Conductor.Text.last_bytes(previous <> output, @output_max)
+                %{live | "output" => Map.put(live["output"], call_id, output)}
               end)
 
             _ ->
@@ -1294,18 +1268,6 @@ defmodule Conductor.OpenCode.Runner do
       _ -> state
     end
   end
-
-  # The last bytes of the output, from the start of a character: a cut inside one would leave invalid UTF-8, which
-  # the page cannot be sent.
-  defp tail(text) when byte_size(text) > @output_max,
-    do: text |> binary_part(byte_size(text) - @output_max, @output_max) |> drop_continuation()
-
-  defp tail(text), do: text
-
-  defp drop_continuation(<<byte, rest::binary>>) when byte in 0x80..0xBF,
-    do: drop_continuation(rest)
-
-  defp drop_continuation(text), do: text
 
   defp schedule(state, key, message, after_ms) do
     if Map.has_key?(state.timers, key) do
@@ -1416,5 +1378,5 @@ defmodule Conductor.OpenCode.Runner do
 
   defp session_id(run_id), do: "ses_cdr" <> hex(run_id)
   defp hex(text), do: Base.encode16(text, case: :lower)
-  defp new_message_id, do: "msg_cdr" <> Base.encode16(:crypto.strong_rand_bytes(10), case: :lower)
+  defp new_message_id, do: "msg_cdr" <> hex(:crypto.strong_rand_bytes(10))
 end

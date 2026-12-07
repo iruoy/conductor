@@ -50,7 +50,6 @@ config :conductor, Conductor.GitHub,
 # events a server would stream.
 config :conductor, Conductor.OpenCode,
   server: false,
-  url: "http://127.0.0.1:4096",
   password: "test-password",
   mcp_token: "test-mcp-token",
   data_dir: Path.join(System.tmp_dir!(), "conductor-test-opencode"),

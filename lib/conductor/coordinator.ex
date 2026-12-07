@@ -271,7 +271,7 @@ defmodule Conductor.Coordinator do
   end
 
   defp fail(run_id, kind, reason) do
-    message = if is_binary(reason), do: reason, else: inspect(reason)
+    message = Conductor.Reason.text(reason)
     Logger.error("coordinator: #{kind} of #{run_id} failed: #{message}")
 
     case Runs.get_run(run_id) do

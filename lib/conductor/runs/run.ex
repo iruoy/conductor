@@ -251,4 +251,10 @@ defmodule Conductor.Runs.Run do
   def terminal_statuses, do: @terminal
   def terminal?(%__MODULE__{status: status}), do: status in @terminal
   def id_for(issue_key, attempt), do: "#{issue_key}-#{attempt}"
+
+  @doc "The run's issue and its sub-issues, as the snapshot taken when the run was queued has them."
+  def issues(%__MODULE__{issue_snapshot: snapshot}) do
+    snapshot = snapshot || %{}
+    [snapshot | snapshot["subtasks"] || []]
+  end
 end

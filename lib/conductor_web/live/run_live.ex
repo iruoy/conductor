@@ -459,8 +459,7 @@ defmodule ConductorWeb.RunLive do
   attr :run, Run, required: true
 
   defp classification_audit(assigns) do
-    snapshot = assigns.run.issue_snapshot || %{}
-    issues = [snapshot | snapshot["subtasks"] || []]
+    [snapshot | _] = issues = Run.issues(assigns.run)
 
     rows =
       Enum.map(issues, fn issue ->
@@ -731,7 +730,7 @@ defmodule ConductorWeb.RunLive do
 
           {:error, reason} ->
             {:noreply,
-             put_flash(socket, :error, "Could not send the answer: #{reason_text(reason)}")}
+             put_flash(socket, :error, "Could not send the answer: #{Reason.text(reason)}")}
         end
     end
   end
@@ -754,7 +753,7 @@ defmodule ConductorWeb.RunLive do
         {:noreply, put_flash(socket, :info, "Aborting…")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Cannot abort: #{reason_text(reason)}")}
+        {:noreply, put_flash(socket, :error, "Cannot abort: #{Reason.text(reason)}")}
     end
   end
 
@@ -764,7 +763,7 @@ defmodule ConductorWeb.RunLive do
         {:noreply, push_navigate(socket, to: ~p"/runs/#{run.id}")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Cannot retry: #{reason_text(reason)}")}
+        {:noreply, put_flash(socket, :error, "Cannot retry: #{Reason.text(reason)}")}
     end
   end
 
@@ -1212,7 +1211,7 @@ defmodule ConductorWeb.RunLive do
     do: "This run cannot go on: a later attempt exists, or it failed before the agent started."
 
   defp message_error(reason) when is_binary(reason), do: reason
-  defp message_error(reason), do: "Could not send the message: #{inspect(reason)}"
+  defp message_error(reason), do: "Could not send the message: #{Reason.text(reason)}"
 
   defp prompt_placeholder(:completed, _head?), do: "Send review feedback to the agent"
   defp prompt_placeholder(:running, true), do: "Message the agent"
@@ -1243,8 +1242,4 @@ defmodule ConductorWeb.RunLive do
       answer_form: to_form(%{}, as: :answer)
     )
   end
-
-  # A reason worded for people as it is, any other as Elixir shows it.
-  defp reason_text(reason) when is_binary(reason), do: reason
-  defp reason_text(reason), do: inspect(reason)
 end
