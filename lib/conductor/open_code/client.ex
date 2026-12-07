@@ -107,7 +107,8 @@ defmodule Conductor.OpenCode.Client do
     do: pages("/api/session/#{session}/message", [], cursor)
 
   # A list read a page at a time, oldest first, by opencode's cursor rules: the first request says the order (and
-  # any filter), the next ones only the cursor of the last item read. Answers the items and that cursor.
+  # any filter), the next ones only the cursor of the last item read. Answers the items and that cursor. It reads on
+  # until a page is empty or the cursor stays: opencode may hand out fewer items a page than asked for.
   defp pages(path, filter, cursor, acc \\ []) do
     params =
       if cursor, do: [cursor: cursor, limit: @page], else: filter ++ [order: "asc", limit: @page]
@@ -117,7 +118,7 @@ defmodule Conductor.OpenCode.Client do
         acc = [page | acc]
         next = get_in(body, ["cursor", "next"]) || cursor
 
-        if length(page) == @page and next != cursor,
+        if page != [] and next != cursor,
           do: pages(path, filter, next, acc),
           else: {:ok, acc |> Enum.reverse() |> Enum.concat(), next}
 

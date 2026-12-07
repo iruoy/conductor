@@ -279,7 +279,8 @@ defmodule Conductor.FakeOpenCode do
     emit(session, "session.execution.started", %{"sessionID" => session})
   end
 
-  defp finish(session, text) do
+  @doc "Ends a session's execution with an answer, as an agent that finished its work would."
+  def finish(session, text) do
     append_quiet(session, [assistant(text), idle()])
     update(&%{&1 | active: MapSet.delete(&1.active, session)})
     emit(session, "session.execution.succeeded", %{"sessionID" => session})
@@ -382,7 +383,7 @@ defmodule Conductor.FakeOpenCode do
   defp respond(conn, "GET", ["api", "session"], params) do
     if fails?(:list_fails),
       do: unavailable(conn),
-      else: page(conn, sessions(params["parentID"]), params)
+      else: page(conn, &sessions(&1["parentID"]), params, ["parentID"])
   end
 
   defp respond(conn, "GET", ["api", "agent"], _),
@@ -417,11 +418,12 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "GET", ["api", "session", sid, "message"], params) do
-    # `:messages_fail` fails every read; `:pages_fail` only the reads after a cursor.
-    if fails?(:messages_fail) or
-         (params["cursor"] && fails?(:pages_fail)),
-       do: unavailable(conn),
-       else: message_page(conn, sid, params)
+    # `:messages_fail` fails every read; `:pages_fail` only the reads after a cursor that has new messages to give.
+    new? = fn -> params["cursor"] && after_cursor(messages(sid), params["cursor"]) != [] end
+
+    if fails?(:messages_fail) or (fails?(:pages_fail) and new?.()),
+      do: unavailable(conn),
+      else: message_page(conn, sid, params)
   end
 
   defp respond(conn, "GET", ["api", "session", sid, "message", id], _) do
@@ -580,37 +582,49 @@ defmodule Conductor.FakeOpenCode do
   # A switch a test turns on to make a route fail.
   defp fails?(key), do: get(&Map.get(&1, key, false))
 
-  defp message_page(conn, sid, params), do: page(conn, messages(sid), params)
+  defp message_page(conn, sid, params), do: page(conn, fn _ -> messages(sid) end, params)
 
-  # A page of `list` (oldest first), as opencode pages its lists: `order` and `limit`, then the `cursor.next` of
-  # the page before.
-  defp page(conn, all, params) do
-    {order, after_id} =
+  # A page of a list (oldest first), as opencode pages its lists: `order`, `limit` and the `filters` named, then
+  # the `cursor.next` of the page before, which carries the order and the filters on. `list` gives the list for
+  # the filters.
+  defp page(conn, list, params, filters \\ []) do
+    query =
       case params["cursor"] do
-        nil ->
-          {params["order"] || "desc", nil}
-
-        cursor ->
-          cursor |> Base.url_decode64!() |> JSON.decode!() |> then(&{&1["order"], &1["id"]})
+        nil -> Map.merge(%{"order" => params["order"] || "desc"}, Map.take(params, filters))
+        cursor -> cursor |> decode_cursor() |> Map.delete("id")
       end
 
-    list = if order == "asc", do: all, else: Enum.reverse(all)
-
-    list =
-      if after_id,
-        do: list |> Enum.drop_while(&(&1["id"] != after_id)) |> Enum.drop(1),
-        else: list
-
-    page = Enum.take(list, String.to_integer(params["limit"] || "50"))
+    page =
+      list.(query)
+      |> after_cursor(params["cursor"], query["order"])
+      # `:page_cap` hands out fewer items a page than asked for, as a server with a lower maximum would.
+      |> Enum.take(
+        min(String.to_integer(params["limit"] || "50"), get(&Map.get(&1, :page_cap, 1_000)))
+      )
 
     next =
       case List.last(page) do
         nil -> nil
-        last -> Base.url_encode64(JSON.encode!(%{"id" => last["id"], "order" => order}))
+        last -> Base.url_encode64(JSON.encode!(Map.put(query, "id", last["id"])))
       end
 
     Req.Test.json(conn, %{"data" => page, "cursor" => %{"previous" => nil, "next" => next}})
   end
+
+  # The items of `all` (oldest first) after a cursor, in the cursor's order (`order` without one).
+  defp after_cursor(all, cursor, order \\ nil)
+  defp after_cursor(all, nil, order), do: if(order == "asc", do: all, else: Enum.reverse(all))
+
+  defp after_cursor(all, cursor, _order) do
+    %{"order" => order, "id" => id} = decode_cursor(cursor)
+
+    all
+    |> after_cursor(nil, order)
+    |> Enum.drop_while(&(&1["id"] != id))
+    |> Enum.drop(1)
+  end
+
+  defp decode_cursor(cursor), do: cursor |> Base.url_decode64!() |> JSON.decode!()
 
   defp interrupt(conn, sid) do
     conn = data(conn, %{"interrupted" => true})

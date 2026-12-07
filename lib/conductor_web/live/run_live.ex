@@ -1073,7 +1073,7 @@ defmodule ConductorWeb.RunLive do
       for {id, output} <- (live || %{})["output"] || %{},
           output != "",
           not MapSet.member?(calls, id),
-          do: {id, tail_text(output, 8000)}
+          do: {id, output |> Conductor.Text.printable() |> tail_text(8000)}
 
     busy =
       case live do
@@ -1088,6 +1088,7 @@ defmodule ConductorWeb.RunLive do
     text = shown.("text")
     reasoning = shown.("reasoning")
 
+    # The outputs are a plain assign: a turn has a few commands running at most, replaced on every update.
     assign(socket,
       live_text: text,
       live_reasoning: reasoning,

@@ -11,6 +11,8 @@ defmodule ConductorWeb.ConfigLive do
 
     {:ok,
      socket
+     # Plain assigns, not streams: the models fill `<select>` options, and the providers (a few dozen) are read
+     # again to build the connect form.
      |> assign(page_title: "Config", models: [], decision_models: [], models_error: nil)
      |> assign_settings(settings)
      |> assign(integrations: [], integrations_error: nil, connect_form: nil, attempt: nil)

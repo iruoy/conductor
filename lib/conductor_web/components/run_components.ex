@@ -796,16 +796,21 @@ defmodule ConductorWeb.RunComponents do
     state = part["state"] || %{}
     status = state["status"]
     args = if is_map(state["input"]), do: state["input"], else: %{}
-    result = Feed.text(state["content"])
+    result = Conductor.Text.printable(Feed.text(state["content"]))
     error = get_in(state, ["error", "message"])
     exit_code = if name == "shell" and status == "completed", do: shell_exit(state)
 
     # A running command shows what it put out last; a result shows from its start.
     output =
       cond do
-        status in ["streaming", "running", "pending"] -> tail_text(assigns.output, @output_max)
-        error -> truncate(Enum.join(Enum.reject([result, error], &blank?/1), "\n"), @output_max)
-        true -> truncate(result, @output_max)
+        status in ["streaming", "running", "pending"] ->
+          assigns.output |> Conductor.Text.printable() |> tail_text(@output_max)
+
+        error ->
+          truncate(Enum.join(Enum.reject([result, error], &blank?/1), "\n"), @output_max)
+
+        true ->
+          truncate(result, @output_max)
       end
 
     assigns =

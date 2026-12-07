@@ -84,10 +84,13 @@ defmodule Conductor.Coordinator do
 
   @impl true
   def handle_continue(:reconcile, state) do
+    # The runner goes on while the runs are reconciled: what it answers is as of this time.
+    asked_at = DateTime.utc_now(:second)
+
     known =
       case Runner.runs() do
         %{} = runs ->
-          runs
+          Map.new(runs, fn {run_id, run} -> {run_id, Map.put(run, :asked_at, asked_at)} end)
 
         error ->
           Logger.error("coordinator: runner sync failed: #{inspect(error)}")
@@ -223,9 +226,9 @@ defmodule Conductor.Coordinator do
     settle(run, settled, state)
   end
 
-  defp reconcile(run, %{status: status, questions: questions}, state) do
-    Runs.sync_questions(run.id, questions)
-    Runs.set_run_state(run.id, status)
+  defp reconcile(run, %{status: status, questions: questions} = known, state) do
+    Runs.sync_questions(run.id, questions, known.asked_at)
+    Runs.set_run_state(run.id, status, known.asked_at)
     state
   end
 

@@ -286,14 +286,31 @@ defmodule Conductor.OpenCode.Server do
         cd: data_dir()
       ])
 
-    case wait_ready(port, 50) do
-      :ok -> {:ok, %{port: port, runs: %{}}}
+    with :ok <- wait_listening(port, System.monotonic_time(:millisecond) + 10_000),
+         :ok <- wait_ready(port, 50) do
+      {:ok, %{port: port, runs: %{}}}
+    else
       {:error, reason} -> {:stop, {:opencode_not_ready, reason}}
     end
   end
 
+  # This port's opencode says when it listens: until then, a server that answers on the address is another one
+  # (that one may well take the same password).
+  defp wait_listening(port, deadline) do
+    receive do
+      {^port, {:data, {_, line}}} ->
+        log_line(line)
+        if line =~ "listening on http", do: :ok, else: wait_listening(port, deadline)
+
+      {^port, {:exit_status, status}} ->
+        {:error, {:exited, status}}
+    after
+      max(deadline - System.monotonic_time(:millisecond), 0) -> {:error, :timeout}
+    end
+  end
+
   # Ready when the server answers and this port's opencode is still running: an opencode that exited (as when
-  # another server holds the port) is not waited for, and whatever answers on the port then is not ours.
+  # another server holds the port) is not waited for.
   defp wait_ready(_port, 0), do: {:error, :timeout}
 
   defp wait_ready(port, tries) do
@@ -314,6 +331,9 @@ defmodule Conductor.OpenCode.Server do
     end
   end
 
+  defp log_line(line),
+    do: if(line =~ ~r/level=(ERROR|WARN)/, do: Logger.warning("opencode: #{line}"))
+
   @impl true
   def handle_call({:put_runs, new}, _from, state) do
     runs = Map.merge(state.runs, new)
@@ -329,7 +349,7 @@ defmodule Conductor.OpenCode.Server do
 
   @impl true
   def handle_info({port, {:data, {_, line}}}, %{port: port} = state) do
-    if line =~ ~r/level=(ERROR|WARN)/, do: Logger.warning("opencode: #{line}")
+    log_line(line)
     {:noreply, state}
   end
 

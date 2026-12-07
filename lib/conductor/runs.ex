@@ -367,16 +367,28 @@ defmodule Conductor.Runs do
     Phoenix.PubSub.broadcast(@pubsub, "run:" <> run_id, {:agent_event, payload})
   end
 
-  @doc "What the runner says the run is doing now: `:running` or `:waiting_for_input`. Unknown runs are ignored."
-  def set_run_state(run_id, status) when status in [:running, :waiting_for_input] do
+  @doc """
+  What the runner says the run is doing now: `:running` or `:waiting_for_input`. Unknown runs are ignored. A
+  status the runner gave at `as_of` does not overwrite the run when it changed in a later second: the runner stores
+  its own changes. (Run times are kept to the second: a change in the same second is overwritten.)
+  """
+  def set_run_state(run_id, status, as_of \\ nil) when status in [:running, :waiting_for_input] do
     case Ash.get!(Run, run_id, not_found_error?: false) do
-      %Run{} = run when status == :running -> resume(run)
-      %Run{} = run -> wait_for_input(run)
       nil -> :ok
+      run -> unless changed_since?(run, as_of), do: put_run_state(run, status)
     end
 
     :ok
   end
+
+  defp changed_since?(_run, nil), do: false
+  defp changed_since?(%Run{updated_at: nil}, _as_of), do: false
+
+  defp changed_since?(%Run{updated_at: updated_at}, as_of),
+    do: DateTime.compare(updated_at, as_of) == :gt
+
+  defp put_run_state(run, :running), do: resume(run)
+  defp put_run_state(run, :waiting_for_input), do: wait_for_input(run)
 
   defp persist(run_id, conversation, role, event) do
     rows = Enum.map(event["messages"] || [], &message_row(run_id, conversation, role, &1))
@@ -457,8 +469,9 @@ defmodule Conductor.Runs do
   @doc """
   Takes over the runner's questions after a restart: adds missing ones, marks answered ones, and withdraws open
   questions the runner no longer has (a form that went with an opencode restart; the agent asks again).
+  `asked_at` is when the runner was asked for `questions`: a question stored since then is not withdrawn.
   """
-  def sync_questions(run_id, questions) do
+  def sync_questions(run_id, questions, asked_at \\ nil) do
     known = MapSet.new(questions, & &1.qid)
 
     for %{qid: qid, text: text, answered: answered} = q <- questions do
@@ -471,7 +484,13 @@ defmodule Conductor.Runs do
       end
     end
 
-    open = for %Question{answered_at: nil, qid: qid} <- list_questions(run_id), do: qid
+    # A question stored since the runner was asked (`asked_at`, to the second) may be one it opened after it
+    # answered: it is kept.
+    open =
+      for %Question{answered_at: nil, qid: qid} = question <- list_questions(run_id),
+          is_nil(asked_at) or DateTime.compare(question.inserted_at, asked_at) == :lt,
+          do: qid
+
     withdraw_questions(run_id, Enum.reject(open, &MapSet.member?(known, &1)))
   end
 

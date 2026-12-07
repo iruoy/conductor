@@ -83,7 +83,7 @@ defmodule Conductor.RunsTest do
     end
   end
 
-  describe "set_run_state/2" do
+  describe "set_run_state/3" do
     test "moves a run between running and waiting, ignoring duplicates, stale states and unknown runs" do
       run = run_fixture(project_fixture(), "SHOP-22", %{status: :running})
       Runs.subscribe(run.id)
@@ -101,6 +101,20 @@ defmodule Conductor.RunsTest do
       assert :ok = Runs.set_run_state("missing", :running)
       assert %{status: :failed, error: "original"} = Runs.get_run!(run.id)
       refute_received {:run_updated, _}
+    end
+
+    test "keeps a status stored since the runner gave its own" do
+      run = run_fixture(project_fixture(), "SHOP-23", %{status: :running})
+      asked_at = DateTime.add(DateTime.utc_now(:second), -1, :second)
+      # The runner opened a question after it answered.
+      assert :ok = Runs.set_run_state(run.id, :waiting_for_input)
+
+      assert :ok = Runs.set_run_state(run.id, :running, asked_at)
+      assert %{status: :waiting_for_input} = Runs.get_run!(run.id)
+
+      # A status stored before the runner was asked is the runner's to change.
+      assert :ok = Runs.set_run_state(run.id, :running, DateTime.add(asked_at, 2, :second))
+      assert %{status: :running} = Runs.get_run!(run.id)
     end
   end
 
@@ -173,6 +187,19 @@ defmodule Conductor.RunsTest do
                Runs.list_questions(run.id)
 
       assert_receive {:question_withdrawn, %{qid: "frm_gone"}}
+    end
+
+    test "sync_questions keeps a question stored since the runner was asked" do
+      run = run_fixture(project_fixture(), "SHOP-1")
+      Runs.subscribe(run.id)
+      asked_at = DateTime.utc_now(:second)
+      # Opened by the runner after it answered, so not among the questions it gave.
+      {:ok, _} = Runs.upsert_question(run.id, "frm_new", "New?", %{"id" => "frm_new"})
+
+      assert :ok = Runs.sync_questions(run.id, [], asked_at)
+
+      assert [%{qid: "frm_new", answered_at: nil}] = Runs.list_questions(run.id)
+      refute_receive {:question_withdrawn, _}
     end
   end
 

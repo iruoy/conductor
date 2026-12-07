@@ -46,6 +46,8 @@ defmodule Conductor.OpenCode.Runner do
   @live_interval 200
   @shell_interval 1_000
   @evaluate_retry 2_000
+  # How long a head has to wake after a subagent ended before its run is evaluated.
+  @wake_grace 5_000
   @output_max 16_000
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -440,6 +442,8 @@ defmodule Conductor.OpenCode.Runner do
 
   # Timers and the stream's own messages. What they do reads the server, the database and what they return: a
   # surprise in there is logged, and the runner keeps its runs (a crash would take the Coordinator down with it).
+  # The state from before the timer fired still holds its key, which would keep that timer from ever being set
+  # again: the key goes, and the timer is tried again later.
   def handle_info(message, state) do
     info(message, state)
   rescue
@@ -448,8 +452,27 @@ defmodule Conductor.OpenCode.Runner do
         "opencode runner #{inspect(message, limit: 3)}: #{Exception.format(:error, error, __STACKTRACE__)}"
       )
 
-      {:noreply, state}
+      case timer_key(message) do
+        nil ->
+          {:noreply, state}
+
+        key ->
+          state = %{state | timers: Map.delete(state.timers, key)}
+          {:noreply, schedule(state, key, message, @evaluate_retry)}
+      end
   end
+
+  # The key in `timers` of each timer message.
+  defp timer_key({:flush_live, sid}), do: {:live, sid}
+  defp timer_key({:collect_forms, sid}), do: {:forms, sid}
+  defp timer_key({:resume_interrupted, run_id}), do: {:resume, run_id}
+  defp timer_key({:save, run_id}), do: {:save, run_id}
+  defp timer_key({:refresh, sid}), do: {:refresh, sid}
+  defp timer_key(:recover), do: :recover
+  defp timer_key({:drop_gone_forms, run_id}), do: {:gone_forms, run_id}
+  defp timer_key({:evaluate, run_id}), do: {:evaluate, run_id}
+  defp timer_key({:poll_shells, sid}), do: {:shells, sid}
+  defp timer_key(_message), do: nil
 
   defp info({:flush_live, session}, state) do
     state = %{state | timers: Map.delete(state.timers, {:live, session})}
@@ -620,8 +643,11 @@ defmodule Conductor.OpenCode.Runner do
       |> live(sid, &%{&1 | "busy" => false, "streaming" => nil, "output" => %{}})
       |> refresh(sid)
 
+    # A subagent's end wakes the head, which then ends again. A subagent the runner resumed after an opencode
+    # restart wakes nobody: its run is evaluated once the head had time to wake, as nothing else would.
     case state.sessions[sid] do
       %{role: "head", run_id: run_id} -> evaluate(state, run_id)
+      %{run_id: run_id} -> schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @wake_grace)
       _ -> state
     end
   end
@@ -751,7 +777,8 @@ defmodule Conductor.OpenCode.Runner do
   # Decides only when no session of the run is active. When the server cannot say, it asks again later: a subagent
   # may still be working, and deciding now could settle the run or turn an interim answer into a question.
   # A session still listed after its execution ended is one the server has not caught up on: no later end event
-  # would ask again, so it asks again itself. One still working asks again when it ends.
+  # would ask again, so it asks again itself. One still working asks again when it ends (a subagent too).
+  # Input still queued for the head (a message sent meanwhile) is run next: the run is not decided before.
   defp decide_when_idle(state, run_id, run) do
     case Client.active_sessions() do
       {:ok, active} when is_map(active) ->
@@ -759,7 +786,22 @@ defmodule Conductor.OpenCode.Runner do
 
         cond do
           listed == [] ->
-            decide(state, run_id)
+            case Client.inbox(run.head) do
+              {:ok, []} ->
+                decide(state, run_id)
+
+              # opencode starts the input, and the head's end evaluates the run again; until it starts, it is
+              # asked again.
+              {:ok, _queued} ->
+                schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
+
+              {:error, reason} ->
+                Logger.warning(
+                  "opencode runner: cannot read the inbox of #{run_id}: #{inspect(reason)}"
+                )
+
+                schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
+            end
 
           Enum.all?(listed, &match?(%{live: %{"busy" => false}}, state.sessions[&1])) ->
             schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
@@ -783,8 +825,11 @@ defmodule Conductor.OpenCode.Runner do
     case Client.messages(run.head) do
       {:ok, messages} ->
         case Feed.outcome(messages) do
+          # No session is active, yet the head has not ended since it was last told something: the server lists
+          # the `idle` marker after it reports the end, or a prompt has not started yet. The end event may have
+          # come already, so nothing else would decide the run: ask again later.
           :unknown ->
-            state
+            schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
 
           {:failed, reason} ->
             settle(state, run_id, failed(reason))
@@ -881,10 +926,15 @@ defmodule Conductor.OpenCode.Runner do
               started?(s),
               do: s
 
+        children = Enum.group_by(sessions, & &1["parentID"])
+
         # A run the Coordinator started again while the listing failed is known already; its subagents are not.
         heads
         |> Enum.reject(&Map.has_key?(state.runs, &1["metadata"]["conductor"]["run_id"]))
-        |> Enum.reduce(state, &recover_head(&2, &1, sessions))
+        |> Enum.reduce(
+          state,
+          &recover_head(&2, &1, children)
+        )
         |> then(fn state ->
           # The subagents of every open run are declared, and waited for, at once: one by one, many runs would
           # keep the runner from answering for longer than its callers wait.
@@ -908,18 +958,27 @@ defmodule Conductor.OpenCode.Runner do
 
   # A running run's head without the start message is a start that stopped between creating the session and sending
   # the prompt. It is left out: the Coordinator starts a run the runner does not know again, and `start_run` picks
-  # up the session and sends the prompt with the same id. When the messages cannot be read, the run is kept.
+  # up the session and sends the prompt with the same id. So is one whose messages cannot be read: sent again, the
+  # prompt is the same message, and the session goes on as it was.
   defp started?(%{"id" => head, "metadata" => %{"conductor" => meta}}) do
     with "running" <- meta["status"] || "running",
          {:ok, messages} <- Client.messages(head) do
       start = "msg_start" <> hex(meta["run_id"])
       Enum.any?(messages, &(&1["id"] == start))
     else
-      _ -> true
+      {:error, reason} ->
+        Logger.warning(
+          "opencode runner: cannot read #{head}, left to start again: #{inspect(reason)}"
+        )
+
+        false
+
+      _ ->
+        true
     end
   end
 
-  defp recover_head(state, session, sessions) do
+  defp recover_head(state, session, children) do
     meta = session["metadata"]["conductor"]
     run_id = meta["run_id"]
 
@@ -935,17 +994,23 @@ defmodule Conductor.OpenCode.Runner do
       sessions: [session["id"]]
     }
 
-    # The listing has every subagent of the run, theirs too: each session is listed with it.
-    state = state |> put_run(run_id, run) |> track_session(run.head, run_id, "head", true)
-    Enum.reduce(descendants(sessions, run.head), state, &add_child(&2, run_id, &1, true))
+    # The listing has every subagent of an open run, theirs too: each session is listed with it. A settled run's
+    # are not tracked: should it go on, they are listed before it is decided.
+    if run.status == :settled do
+      state |> put_run(run_id, run) |> track_session(run.head, run_id, "head", false)
+    else
+      state = state |> put_run(run_id, run) |> track_session(run.head, run_id, "head", true)
+      Enum.reduce(descendants(children, run.head), state, &add_child(&2, run_id, &1, true))
+    end
   end
 
-  # The sessions started from `parent`, and from those in turn, each before its own, oldest first.
-  defp descendants(sessions, parent) do
-    sessions
-    |> Enum.filter(&(&1["parentID"] == parent))
+  # The sessions started from `parent` (`children`: sessions by parent id), and from those in turn, each before
+  # its own, oldest first.
+  defp descendants(children, parent) do
+    children
+    |> Map.get(parent, [])
     |> Enum.sort_by(&get_in(&1, ["time", "created"]))
-    |> Enum.flat_map(&[&1 | descendants(sessions, &1["id"])])
+    |> Enum.flat_map(&[&1 | descendants(children, &1["id"])])
   end
 
   # A subagent session of a run, named by its title (or agent) as the subagent tool names it, so its role is the

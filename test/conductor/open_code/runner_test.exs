@@ -131,10 +131,11 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert Runner.run_of_session("ses_other") == nil
     assert ["sub:Subtask #2"] = for({"ses_missed", role} <- Runs.conversations(run.id), do: role)
 
-    # Only the run's own sessions were asked for their children; the server's list was not read whole.
+    # Only the run's own sessions were asked for their children; the server's list was not read whole. A next page
+    # carries only the cursor, which holds the filter.
     assert Fake.requests("GET", "/api/session")
            |> Enum.drop(listed)
-           |> Enum.all?(&is_map_key(&1, "parentID"))
+           |> Enum.all?(&(is_map_key(&1, "parentID") or is_map_key(&1, "cursor")))
   end
 
   test "waits when the server cannot say whether subagents still work", %{run: run, head: head} do
@@ -859,6 +860,49 @@ defmodule Conductor.OpenCode.RunnerTest do
              Runner.models_by_type()
 
     assert [_] = Fake.requests("GET", "/api/model")
+  end
+
+  test "decides a run once a subagent that wakes nobody has ended", %{run: run} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+
+    # A subagent the runner resumed after an opencode restart: the head's call that started it went with the
+    # restart, so its end does not wake the head.
+    Fake.add_subagent(run_id, "ses_child", "Subtask")
+    Fake.update(&%{&1 | active: MapSet.put(&1.active, "ses_child")})
+    Fake.emit("ses_child", "session.execution.started", %{"sessionID" => "ses_child"})
+    Fake.settle(run_id, "completed")
+
+    # Long enough for a re-check scheduled before to have come and gone: only the subagent's end is left.
+    refute_receive {:run_settled, ^run_id, _}, 2_500
+
+    Fake.finish("ses_child", "Subtask done.")
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 8_000
+  end
+
+  test "does not decide a run while input waits for its head", %{run: run} do
+    start_runner()
+    run_id = run.id
+    head = Fake.head(run_id)
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+
+    Fake.update(&put_in(&1, [:inbox, head], [%{"id" => "msg_more", "sessionID" => head}]))
+    Fake.settle(run_id, "completed")
+    refute_receive {:run_settled, ^run_id, _}, 500
+
+    # opencode took the input: its run ends as the agent says.
+    Fake.update(&put_in(&1, [:inbox, head], []))
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
+  end
+
+  test "reads every page when opencode hands out fewer messages a page than asked for" do
+    Fake.update(&Map.put(&1, :page_cap, 2))
+    messages = for n <- 1..5, do: Fake.user("msg_#{n}", "Message #{n}")
+    Fake.put_messages("ses_paged", messages)
+
+    assert {:ok, read} = Conductor.OpenCode.Client.messages("ses_paged")
+    assert Enum.map(read, & &1["id"]) == Enum.map(messages, & &1["id"])
   end
 
   test "finds the run of a session" do
