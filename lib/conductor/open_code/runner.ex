@@ -406,6 +406,11 @@ defmodule Conductor.OpenCode.Runner do
     {:noreply, if(state.runs[run_id], do: write_metadata(state, run_id), else: state)}
   end
 
+  def handle_info({:refresh, sid}, state) do
+    state = %{state | timers: Map.delete(state.timers, {:refresh, sid})}
+    {:noreply, refresh(state, sid)}
+  end
+
   def handle_info(:recover, state) do
     state = %{state | timers: Map.delete(state.timers, :recover)}
     {:noreply, recover(state)}
@@ -934,16 +939,27 @@ defmodule Conductor.OpenCode.Runner do
           :ok
       end
 
-      put_in(state.sessions[sid], %{
-        session
-        | sent: Map.merge(session.sent, hashes),
-          cursor: cursor,
-          open: Enum.uniq(retry ++ open_ids(session.open, messages)),
-          attached: true
-      })
+      state =
+        put_in(state.sessions[sid], %{
+          session
+          | sent: Map.merge(session.sent, hashes),
+            cursor: cursor,
+            open: Enum.uniq(retry ++ open_ids(session.open, messages)),
+            attached: true
+        })
+
+      if retry == [], do: state, else: retry_refresh(state, sid, :reread_failed)
     else
+      {:error, reason} -> retry_refresh(state, sid, reason)
       _ -> state
     end
+  end
+
+  # The last event of a session may be the only one that would read its end: a failed read is tried again, also
+  # after the run settled.
+  defp retry_refresh(state, sid, reason) do
+    Logger.warning("opencode runner: cannot read #{sid} yet: #{inspect(reason)}")
+    schedule(state, {:refresh, sid}, {:refresh, sid}, @evaluate_retry)
   end
 
   # The open messages as they are now, but for those the new page holds already; one that is gone is dropped.

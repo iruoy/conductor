@@ -388,6 +388,23 @@ defmodule Conductor.OpenCode.RunnerTest do
     end)
   end
 
+  test "reads the transcript again when reading it failed at the end of the run", %{run: run} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    sync()
+    final? = fn -> Enum.any?(Runs.list_events(run_id), &(inspect(&1.payload) =~ "All done.")) end
+
+    # Reading the new messages fails; reading them all for the verdict does not.
+    Fake.update(&Map.put(&1, :pages_fail, true))
+    Fake.settle(run_id, "completed")
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
+    refute final?.()
+
+    Fake.update(&Map.put(&1, :pages_fail, false))
+    eventually(fn -> assert final?.() end)
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id

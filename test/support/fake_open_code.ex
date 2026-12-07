@@ -291,9 +291,11 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "GET", ["api", "session", sid, "message"], params) do
-    if get(&Map.get(&1, :messages_fail, false)),
-      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
-      else: message_page(conn, sid, params)
+    # `:messages_fail` fails every read; `:pages_fail` only the reads after a cursor.
+    if get(&Map.get(&1, :messages_fail, false)) or
+         (params["cursor"] && get(&Map.get(&1, :pages_fail, false))),
+       do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+       else: message_page(conn, sid, params)
   end
 
   defp respond(conn, "GET", ["api", "session", sid, "message", id], _) do
