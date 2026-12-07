@@ -42,6 +42,21 @@ defmodule Conductor.OpenCode.ServerTest do
       assert :ok = Server.await_subagents("shop-1-1", "/tmp/shop", 1_000)
     end
 
+    test "waits for several runs at once" do
+      names =
+        for id <- ~w(shop-1-1 shop-2-1), c <- ~w(low medium high), do: Server.subagent(id, c)
+
+      Conductor.FakeOpenCode.update(&Map.put(&1, :agents, names))
+      assert :ok = Server.await_subagents([{"shop-1-1", "/tmp/a"}, {"shop-2-1", "/tmp/b"}], 1_000)
+
+      started = System.monotonic_time(:millisecond)
+
+      assert {:error, :timeout} =
+               Server.await_subagents([{"shop-1-1", "/tmp/a"}, {"shop-3-1", "/tmp/b"}], 300)
+
+      assert System.monotonic_time(:millisecond) - started < 1_000
+    end
+
     test "gives up after the timeout when opencode does not have them" do
       Conductor.FakeOpenCode.update(&Map.put(&1, :agents, [Server.subagent("shop-1-1", "low")]))
       assert {:error, :timeout} = Server.await_subagents("shop-1-1", "/tmp/shop", 300)

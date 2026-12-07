@@ -633,6 +633,77 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert_receive {:run_settled, ^run_id, %{outcome: "failed", error: "aborted"}}
   end
 
+  test "sessions an abort stopped stay stopped after the run goes on and Conductor restarts", %{
+    run: run,
+    head: head
+  } do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    Fake.add_subagent(run_id, "ses_child", "Subtask")
+
+    Fake.put_messages("ses_child", [
+      Fake.user("msg_sub", "Implement #2"),
+      Fake.assistant("Working")
+    ])
+
+    Fake.update(&%{&1 | active: MapSet.put(&1.active, "ses_child")})
+    sync()
+
+    assert :ok = Runner.abort(run_id)
+    assert_receive {:run_settled, ^run_id, %{error: "aborted"}}
+    assert {:ok, _} = Runner.resume(run_id, "Go on with #1 [fake:hang]")
+    stop_supervised!(Runner)
+
+    # The server restarted: every session idles.
+    Fake.update(&%{&1 | active: MapSet.new()})
+    start_runner()
+    sync()
+
+    assert Fake.requests("POST", "/api/session/ses_child/prompt") |> Enum.filter(& &1["resume"]) ==
+             []
+
+    assert [%{"resume" => true}] =
+             Fake.requests("POST", "/api/session/#{head}/prompt") |> Enum.filter(& &1["resume"])
+  end
+
+  test "a head interrupted by a restart goes on instead of failing, resumed once", %{
+    run: run,
+    head: head
+  } do
+    run_id = run.id
+
+    session = %{
+      "id" => head,
+      "location" => %{"directory" => @cwd},
+      "metadata" => %{
+        "conductor" => %{"run_id" => run_id, "status" => "running", "models" => @models}
+      }
+    }
+
+    Fake.update(&put_in(&1.sessions[head], session))
+
+    Fake.put_messages(head, [
+      Fake.user("msg_start" <> Base.encode16(run_id, case: :lower), "Implement #1"),
+      Fake.assistant("Half"),
+      Fake.idle("interrupted")
+    ])
+
+    # The run is started again before the runner has listed the sessions, and the resume is not under way yet when
+    # the run is looked at again.
+    Fake.update(&(&1 |> Map.put(:list_fails, true) |> Map.put(:prompt_fails, false)))
+    start_runner()
+    sync()
+    assert {:ok, :running} = Runner.start_run(run_id, @cwd, "Implement #1", @models)
+    send(Process.whereis(Runner), {:evaluate, run_id})
+    sync()
+
+    refute_received {:run_settled, ^run_id, %{outcome: "failed"}}
+    resumes = Fake.requests("POST", "/api/session/#{head}/prompt") |> Enum.filter(& &1["resume"])
+    assert [%{"id" => id} | _] = resumes
+    assert Enum.all?(resumes, &(&1["id"] == id))
+  end
+
   test "aborts every session of the run", %{run: run, head: head} do
     start_runner()
     run_id = run.id

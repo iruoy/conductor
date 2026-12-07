@@ -127,7 +127,8 @@ defmodule Conductor.OpenCode.Runner do
 
   # ─── State ───────────────────────────────────────────────────────────────
   #
-  # runs:     run_id => %{head, cwd, models, status, settled, aborted, questions: %{qid => question}, sessions}
+  # runs:     run_id => %{head, cwd, models, status, settled, aborted, questions: %{qid => question}, sessions,
+  #           stopped: the sessions an abort interrupted, which stay so until told to go on}
   # sessions: session id => %{run_id, role, sent: %{message id => hash}, cursor, open, attached, live, shells}
   #           (`cursor`: opencode's cursor after the last message read; `open`: ids of messages that may still change)
   # stream:   pid of the event stream, every session's events
@@ -148,7 +149,20 @@ defmodule Conductor.OpenCode.Runner do
   end
 
   @impl true
-  def handle_continue(:recover, state), do: {:noreply, state |> ensure_stream() |> recover()}
+  def handle_continue(:recover, state) do
+    state = ensure_stream(state)
+
+    try do
+      {:noreply, recover(state)}
+    rescue
+      error ->
+        Logger.error(
+          "opencode runner recovery: #{Exception.format(:error, error, __STACKTRACE__)}"
+        )
+
+        {:noreply, schedule(state, :recover, :recover, @evaluate_retry)}
+    end
+  end
 
   @impl true
   def handle_call(request, _from, state) do
@@ -230,6 +244,7 @@ defmodule Conductor.OpenCode.Runner do
         | status: :running,
           settled: nil,
           aborted: false,
+          stopped: List.delete(run.stopped, run.head),
           questions: withdraw_open_questions(run_id, run.questions)
       }
 
@@ -273,6 +288,7 @@ defmodule Conductor.OpenCode.Runner do
       status: :running,
       settled: nil,
       aborted: false,
+      stopped: [],
       questions: %{},
       sessions: [head]
     }
@@ -397,7 +413,28 @@ defmodule Conductor.OpenCode.Runner do
       {:noreply, state}
   end
 
-  def handle_info({:flush_live, session}, state) do
+  # The event stream ended (the server restarted, or the connection dropped): reconnect and catch up from the API,
+  # since the stream does not replay what was missed.
+  def handle_info({:EXIT, pid, reason}, %{stream: pid} = state) do
+    Logger.warning("opencode event stream ended: #{inspect(reason)}")
+    Process.send_after(self(), :reconnect, 1_000)
+    {:noreply, %{state | stream: nil}}
+  end
+
+  # Timers and the stream's own messages. What they do reads the server, the database and what they return: a
+  # surprise in there is logged, and the runner keeps its runs (a crash would take the Coordinator down with it).
+  def handle_info(message, state) do
+    info(message, state)
+  rescue
+    error ->
+      Logger.error(
+        "opencode runner #{inspect(message, limit: 3)}: #{Exception.format(:error, error, __STACKTRACE__)}"
+      )
+
+      {:noreply, state}
+  end
+
+  defp info({:flush_live, session}, state) do
     state = %{state | timers: Map.delete(state.timers, {:live, session})}
 
     case state.sessions[session] do
@@ -408,12 +445,12 @@ defmodule Conductor.OpenCode.Runner do
     {:noreply, state}
   end
 
-  def handle_info({:collect_forms, sid}, state) do
+  defp info({:collect_forms, sid}, state) do
     state = %{state | timers: Map.delete(state.timers, {:forms, sid})}
     {:noreply, collect_forms(state, sid)}
   end
 
-  def handle_info({:resume_interrupted, run_id}, state) do
+  defp info({:resume_interrupted, run_id}, state) do
     state = %{state | timers: Map.delete(state.timers, {:resume, run_id})}
 
     case state.runs[run_id] do
@@ -422,22 +459,22 @@ defmodule Conductor.OpenCode.Runner do
     end
   end
 
-  def handle_info({:save, run_id}, state) do
+  defp info({:save, run_id}, state) do
     state = %{state | timers: Map.delete(state.timers, {:save, run_id})}
     {:noreply, if(state.runs[run_id], do: write_metadata(state, run_id), else: state)}
   end
 
-  def handle_info({:refresh, sid}, state) do
+  defp info({:refresh, sid}, state) do
     state = %{state | timers: Map.delete(state.timers, {:refresh, sid})}
     {:noreply, refresh(state, sid)}
   end
 
-  def handle_info(:recover, state) do
+  defp info(:recover, state) do
     state = %{state | timers: Map.delete(state.timers, :recover)}
     {:noreply, recover(state)}
   end
 
-  def handle_info({:drop_gone_forms, run_id}, state) do
+  defp info({:drop_gone_forms, run_id}, state) do
     state = %{state | timers: Map.delete(state.timers, {:gone_forms, run_id})}
 
     case state.runs[run_id] do
@@ -449,31 +486,23 @@ defmodule Conductor.OpenCode.Runner do
     end
   end
 
-  def handle_info({:evaluate, run_id}, state) do
+  defp info({:evaluate, run_id}, state) do
     state = %{state | timers: Map.delete(state.timers, {:evaluate, run_id})}
     {:noreply, evaluate(state, run_id)}
   end
 
-  def handle_info({:poll_shells, session}, state) do
+  defp info({:poll_shells, session}, state) do
     state = %{state | timers: Map.delete(state.timers, {:shells, session})}
     {:noreply, poll_shells(state, session)}
   end
 
-  # The event stream ended (the server restarted, or the connection dropped): reconnect and catch up from the API,
-  # since the stream does not replay what was missed.
-  def handle_info({:EXIT, pid, reason}, %{stream: pid} = state) do
-    Logger.warning("opencode event stream ended: #{inspect(reason)}")
-    Process.send_after(self(), :reconnect, 1_000)
-    {:noreply, %{state | stream: nil}}
-  end
-
-  def handle_info(:reconnect, state), do: {:noreply, state |> ensure_stream() |> catch_up()}
+  defp info(:reconnect, state), do: {:noreply, state |> ensure_stream() |> catch_up()}
 
   # The stream is connected only some time after it is started: what happened until then is read again now.
-  def handle_info({:stream_connected, pid}, %{stream: pid} = state),
+  defp info({:stream_connected, pid}, %{stream: pid} = state),
     do: {:noreply, catch_up(state)}
 
-  def handle_info(_message, state), do: {:noreply, state}
+  defp info(_message, state), do: {:noreply, state}
 
   # Reads every open run again, for the events the stream did not carry.
   defp catch_up(state) do
@@ -543,8 +572,21 @@ defmodule Conductor.OpenCode.Runner do
     |> refresh(sid)
   end
 
-  defp handle_event(%{"type" => "session.execution.started", "data" => data}, state),
-    do: live(state, data["sessionID"], &%{&1 | "busy" => true})
+  # A session that works again (the head gave a stopped subagent new work) is no longer kept stopped.
+  defp handle_event(%{"type" => "session.execution.started", "data" => data}, state) do
+    sid = data["sessionID"]
+
+    state =
+      with %{run_id: run_id} <- state.sessions[sid],
+           %{stopped: stopped} = run when stopped != [] <- state.runs[run_id],
+           true <- sid in stopped and run.status != :settled do
+        save(state, run_id, %{run | stopped: List.delete(stopped, sid)})
+      else
+        _ -> state
+      end
+
+    live(state, sid, &%{&1 | "busy" => true})
+  end
 
   defp handle_event(%{"type" => type, "data" => data}, state)
        when type in ~w(session.step.ended session.step.failed session.retry.scheduled
@@ -652,7 +694,11 @@ defmodule Conductor.OpenCode.Runner do
           do: {session, reason}
 
     if failures == [] do
-      settle(state, run_id, failed("aborted"))
+      run = state.runs[run_id]
+
+      state
+      |> put_run(run_id, %{run | stopped: Enum.uniq(run.stopped ++ run.sessions)})
+      |> settle(run_id, failed("aborted"))
     else
       Logger.warning("opencode runner: cannot interrupt #{run_id} yet: #{inspect(failures)}")
       schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
@@ -689,8 +735,20 @@ defmodule Conductor.OpenCode.Runner do
           {:failed, reason} ->
             settle(state, run_id, failed(reason))
 
+          # Only an abort interrupts on purpose, and it settles the run itself: a head interrupted otherwise (an
+          # opencode restart) goes on, also when a resume sent just before is not under way yet.
           :interrupted ->
-            settle(state, run_id, failed("interrupted"))
+            if run.head in run.stopped do
+              settle(state, run_id, failed("interrupted"))
+            else
+              case resume_session(run_id, run.head, messages) do
+                :ok ->
+                  state
+
+                {:error, _} ->
+                  schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
+              end
+            end
 
           :succeeded ->
             text = Feed.last_answer(messages) || ""
@@ -766,6 +824,15 @@ defmodule Conductor.OpenCode.Runner do
         |> Enum.reduce(state, &recover_head(&2, &1, sessions))
         |> adopt_children()
         |> then(fn state ->
+          # The subagents of every open run are declared, and waited for, at once: one by one, many runs would
+          # keep the runner from answering for longer than its callers wait.
+          open =
+            for {run_id, %{status: s} = run} <- state.runs,
+                s != :settled,
+                do: {run_id, run.models, run.cwd}
+
+          Server.put_runs(open)
+
           Enum.reduce(state.runs, state, fn {run_id, run}, state ->
             recover_run(state, run_id, run)
           end)
@@ -806,6 +873,7 @@ defmodule Conductor.OpenCode.Runner do
       status: status_atom(meta["status"]),
       settled: atomize_settled(meta["settled"]),
       aborted: meta["aborted"] || false,
+      stopped: meta["stopped"] || [],
       questions: meta["questions"] || %{},
       sessions: [session["id"] | Enum.map(children, & &1["id"])]
     }
@@ -813,7 +881,9 @@ defmodule Conductor.OpenCode.Runner do
     state = state |> put_run(run_id, run) |> track_session(run.head, run_id, "head")
 
     Enum.reduce(children, state, fn child, state ->
-      track_session(state, child["id"], run_id, "sub:" <> (child["title"] || child["id"]))
+      # Named as `session.created` and `adopt_children/1` name it, so its role is the same after a restart.
+      role = "sub:" <> (child["title"] || child["agent"] || child["id"])
+      track_session(state, child["id"], run_id, role)
     end)
   end
 
@@ -844,7 +914,6 @@ defmodule Conductor.OpenCode.Runner do
   defp recover_run(state, _run_id, %{status: :settled}), do: state
 
   defp recover_run(state, run_id, run) do
-    declare(run_id, run.models, run.cwd)
     state = Enum.reduce(run.sessions, state, &refresh(&2, &1))
     state = drop_gone_forms(state, run_id)
     state = resume_interrupted(state, run_id)
@@ -868,6 +937,7 @@ defmodule Conductor.OpenCode.Runner do
         {:ok, active} when is_map(active) ->
           for session <- run.sessions,
               not Map.has_key?(active, session),
+              session not in run.stopped,
               {:error, reason} <- [resume_if_interrupted(run_id, session)],
               do: reason
 
@@ -885,15 +955,17 @@ defmodule Conductor.OpenCode.Runner do
 
   defp resume_if_interrupted(run_id, session) do
     with {:ok, messages} <- Client.messages(session) do
-      if Feed.interrupted?(messages) do
-        Logger.info("opencode runner: resuming #{run_id} session #{session}")
-
-        with {:ok, _} <- Client.prompt(session, %{id: new_message_id(), text: "", resume: true}),
-             do: :ok
-      else
-        :ok
-      end
+      if Feed.interrupted?(messages), do: resume_session(run_id, session, messages), else: :ok
     end
+  end
+
+  # The resume prompt's id follows from where the session stopped, so a second resume of the same stop, sent
+  # before the server lists the first as under way, is the same message and does nothing.
+  defp resume_session(run_id, session, messages) do
+    Logger.info("opencode runner: resuming #{run_id} session #{session}")
+    id = "msg_resume" <> hex(List.last(messages)["id"] || session)
+
+    with {:ok, _} <- Client.prompt(session, %{id: id, text: "", resume: true}), do: :ok
   end
 
   # Only what the server says is gone is dropped: when it cannot list the forms of a session, every question stays.
@@ -1221,6 +1293,7 @@ defmodule Conductor.OpenCode.Runner do
       "status" => Atom.to_string(run.status),
       "settled" => run.settled,
       "aborted" => run.aborted,
+      "stopped" => run.stopped,
       "questions" => run.questions
     }
   end

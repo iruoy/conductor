@@ -51,39 +51,68 @@ defmodule Conductor.OpenCode.Server do
   a prompt sent at once could find no subagents to give work to. After `timeout` ms it goes on without them.
   """
   def put_run(run_id, models, directory, timeout \\ 5_000) do
-    with :ok <- put_run(run_id, models) do
-      if GenServer.whereis(__MODULE__), do: await_subagents(run_id, directory, timeout), else: :ok
+    put_runs([{run_id, models, directory}], timeout)
+  end
+
+  @doc "Declares several runs' subagents (`[{run_id, models, directory}]`) and waits for them all at once."
+  def put_runs(runs, timeout \\ 5_000) do
+    results = for {run_id, models, _directory} <- runs, do: put_run(run_id, models)
+
+    cond do
+      error = Enum.find(results, &(&1 != :ok)) ->
+        error
+
+      GenServer.whereis(__MODULE__) ->
+        await_subagents(for({id, _, dir} <- runs, do: {id, dir}), timeout)
+
+      true ->
+        :ok
     end
   end
 
   @doc false
-  def await_subagents(run_id, directory, timeout) do
-    names = MapSet.new(@complexities, &subagent(run_id, &1))
+  def await_subagents(run_id, directory, timeout),
+    do: await_subagents([{run_id, directory}], timeout)
+
+  @doc false
+  def await_subagents(runs, timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
-    await_subagents(names, directory, deadline, run_id)
+    wait_for(runs, deadline)
   end
 
-  defp await_subagents(names, directory, deadline, run_id) do
-    known =
-      case Conductor.OpenCode.Client.agents(directory) do
-        {:ok, agents} when is_list(agents) -> MapSet.new(agents, & &1["id"])
-        _ -> MapSet.new()
-      end
+  # Each run's subagents in its directory; a directory is asked once for all its runs.
+  defp wait_for(runs, deadline) do
+    missing =
+      runs
+      |> Enum.group_by(fn {_id, dir} -> dir end, fn {id, _dir} -> id end)
+      |> Enum.flat_map(fn {dir, ids} ->
+        known =
+          case Conductor.OpenCode.Client.agents(dir) do
+            {:ok, agents} when is_list(agents) -> MapSet.new(agents, & &1["id"])
+            _ -> MapSet.new()
+          end
+
+        for id <- ids,
+            not Enum.all?(@complexities, &MapSet.member?(known, subagent(id, &1))),
+            do: {id, dir}
+      end)
 
     cond do
-      MapSet.subset?(names, known) ->
+      missing == [] ->
         :ok
 
       System.monotonic_time(:millisecond) >= deadline ->
+        ids = Enum.map(missing, &elem(&1, 0))
+
         Logger.warning(
-          "opencode has not loaded the subagents of #{run_id} yet; going on without waiting"
+          "opencode has not loaded the subagents of #{inspect(ids)} yet; going on without"
         )
 
         {:error, :timeout}
 
       true ->
         Process.sleep(100)
-        await_subagents(names, directory, deadline, run_id)
+        wait_for(missing, deadline)
     end
   end
 
@@ -173,13 +202,16 @@ defmodule Conductor.OpenCode.Server do
   def data_dir, do: Path.expand(Keyword.get(config(), :data_dir, "data/opencode"))
   defp config_path, do: Path.join([data_dir(), "xdg", "opencode", "opencode.jsonc"])
 
-  # The config holds the MCP token: only the user Conductor runs as may read it.
+  # The config holds the MCP token: only the user Conductor runs as may read it. opencode watches the file and reads
+  # it as it changes, so it is written beside it and renamed into place: a reload never sees half a file.
   defp write(runs) do
     path = config_path()
+    tmp = path <> ".tmp"
     File.mkdir_p!(Path.dirname(path))
-    unless File.exists?(path), do: File.touch!(path)
-    File.chmod!(path, 0o600)
-    File.write!(path, JSON.encode!(config_document(runs)))
+    File.write!(tmp, "")
+    File.chmod!(tmp, 0o600)
+    File.write!(tmp, JSON.encode!(config_document(runs)))
+    File.rename!(tmp, path)
   end
 
   # opencode serve does not stop when its stdin closes, so it would outlive a Phoenix that stopped, or was killed,
@@ -230,22 +262,31 @@ defmodule Conductor.OpenCode.Server do
         cd: data_dir()
       ])
 
-    case wait_ready(50) do
+    case wait_ready(port, 50) do
       :ok -> {:ok, %{port: port, runs: %{}}}
       {:error, reason} -> {:stop, {:opencode_not_ready, reason}}
     end
   end
 
-  defp wait_ready(0), do: {:error, :timeout}
+  # Ready when the server answers and this port's opencode is still running: an opencode that exited (as when
+  # another server holds the port) is not waited for, and whatever answers on the port then is not ours.
+  defp wait_ready(_port, 0), do: {:error, :timeout}
 
-  defp wait_ready(tries) do
+  defp wait_ready(port, tries) do
     case Client.info() do
       {:ok, _} ->
-        :ok
+        receive do
+          {^port, {:exit_status, status}} -> {:error, {:exited, status}}
+        after
+          0 -> :ok
+        end
 
       {:error, _} ->
-        Process.sleep(200)
-        wait_ready(tries - 1)
+        receive do
+          {^port, {:exit_status, status}} -> {:error, {:exited, status}}
+        after
+          200 -> wait_ready(port, tries - 1)
+        end
     end
   end
 
