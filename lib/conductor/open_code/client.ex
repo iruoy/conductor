@@ -8,6 +8,9 @@ defmodule Conductor.OpenCode.Client do
 
   def info, do: get("/api/info", [])
 
+  @doc "The server's plugins for a directory: none until opencode has loaded them, providers' plugins among them."
+  def plugins(directory), do: get("/api/plugin", location: directory)
+
   def models(directory, types \\ ["chat"]),
     do: get("/api/model", [location: directory] ++ for(type <- types, do: {:types, type}))
 

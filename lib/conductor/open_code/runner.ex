@@ -87,10 +87,27 @@ defmodule Conductor.OpenCode.Runner do
   """
   def decision_models, do: models("decision")
 
-  # opencode loads its model catalog in the background after it starts: an empty list is retried for a few seconds.
-  # Decision models are asked for together with the chat models: on their own, opencode can answer none right after
-  # it starts.
-  defp models(type, tries \\ 15) do
+  # opencode loads its model catalog in the background after it starts, and providers that come from plugins (Claude
+  # Agent's) only once its plugins have loaded, which it shows by listing them: until it does, or for 5 seconds, the
+  # models are not read yet. An empty list is retried for a few seconds too. Decision models are asked for together
+  # with the chat models: on their own, opencode can answer none right after it starts.
+  defp models(type) do
+    await_plugins(25)
+    models(type, 15)
+  end
+
+  defp await_plugins(tries) do
+    case Client.plugins(Server.data_dir()) do
+      {:ok, []} when tries > 1 ->
+        Process.sleep(200)
+        await_plugins(tries - 1)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp models(type, tries) do
     case Client.models(Server.data_dir(), Enum.uniq(["chat", type])) do
       {:ok, []} when tries > 1 ->
         Process.sleep(200)

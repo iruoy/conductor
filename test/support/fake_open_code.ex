@@ -34,6 +34,9 @@ defmodule Conductor.FakeOpenCode do
           decisions: Keyword.get(opts, :decisions, {:error, 500}),
           # Decision requests answered "not found" first, as by an opencode that has not loaded the directory yet.
           decision_misses: Keyword.get(opts, :decision_misses, 0),
+          # Plugin lists answered empty first, as by an opencode still loading them: until then the model list holds
+          # only the first model, as opencode's lacks the providers that plugins add.
+          plugin_misses: Keyword.get(opts, :plugin_misses, 0),
           models: Keyword.get(opts, :models, default_models())
         }
       end,
@@ -269,7 +272,17 @@ defmodule Conductor.FakeOpenCode do
       for {"types", type} <- URI.query_decoder(conn.query_string), do: type
 
     types = if types == [], do: ["chat"], else: types
-    data(conn, Enum.filter(get(& &1.models), &((&1["type"] || "chat") in types)))
+    models = Enum.filter(get(& &1.models), &((&1["type"] || "chat") in types))
+    data(conn, if(get(& &1.plugin_misses) > 0, do: Enum.take(models, 1), else: models))
+  end
+
+  defp respond(conn, "GET", ["api", "plugin"], _) do
+    if get(& &1.plugin_misses) > 0 do
+      update(&%{&1 | plugin_misses: &1.plugin_misses - 1})
+      data(conn, [])
+    else
+      data(conn, [%{"id" => "faux.provider", "state" => %{"status" => "active"}}])
+    end
   end
 
   defp respond(conn, "GET", ["api", "session"], params) do

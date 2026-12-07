@@ -10,11 +10,12 @@ suggestions off again. The choice applies to runs provisioned after it is saved.
 
 The list holds the decision models (catalog `type` `decision`) of the providers connected in Conductor's opencode
 database (see the README's `opencode auth login` line), which opencode only lists when asked for that type. Chat
-models are refused for decisions ("is a chat model, not a decision model"). In opencode 2.4.5 these worked:
+models are refused for decisions ("is a chat model, not a decision model"). In opencode 2.4.5:
 
-- `openrouter/perplexity/pplx-decider-v1.3:free` and `opencode/jev-1.13-free`, free;
-- `opencode/gpt-6-luna-decision`, OpenAI's decision model, billed from an OpenCode balance. OpenAI's own provider
-  has no route for decisions yet (anomalyco/opencode#65569).
+- `openrouter/perplexity/pplx-decider-v1.3:free` and `opencode/jev-1.13-free` are free, and answered;
+- OpenAI's decision model is `opencode/gpt-6-luna-decision`, billed from an OpenCode balance: without one opencode
+  does not list it and refuses it ("Your balance is empty"). OpenAI's own provider has no route for decisions yet
+  (anomalyco/opencode#65569).
 
 Only issues without a Size are asked about: one `choice` question (low, medium, high) per issue, in a single request
 that holds the issue tree as JSON, with every Size removed. The titles and descriptions may contain private project

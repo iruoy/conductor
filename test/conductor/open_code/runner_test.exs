@@ -728,6 +728,14 @@ defmodule Conductor.OpenCode.RunnerTest do
              Runner.models()
   end
 
+  test "lists the models once opencode has loaded its plugins, which add providers" do
+    Fake.update(&%{&1 | plugin_misses: 3})
+    start_runner()
+
+    assert {:ok, [%{"id" => "faux-1"}, %{"id" => "faux-2"}]} = Runner.models()
+    assert {:ok, [%{"id" => "decider-1"}]} = Runner.decision_models()
+  end
+
   test "finds the run of a session" do
     start_runner()
     assert Runner.run_of_session("ses_unknown") == nil
