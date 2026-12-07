@@ -177,6 +177,8 @@ defmodule Conductor.OpenCode.Runner do
       sessions: %{},
       stream: nil,
       timers: %{},
+      # Sessions whose subagents could not be listed: the run they are part of may have more sessions.
+      unlisted: MapSet.new(),
       forward_to: Keyword.get(opts, :forward_to)
     }
 
@@ -301,7 +303,8 @@ defmodule Conductor.OpenCode.Runner do
 
       run ->
         state = save(state, run_id, %{run | aborted: true})
-        {:ok, finish_abort(state, run_id)}
+        # Through evaluate, which first makes sure it knows every session to interrupt.
+        {:ok, evaluate(state, run_id)}
     end
   end
 
@@ -713,7 +716,31 @@ defmodule Conductor.OpenCode.Runner do
     run = state.runs[run_id]
 
     cond do
-      run == nil or run.status == :settled -> state
+      run == nil or run.status == :settled ->
+        state
+
+      true ->
+        state = list_again(state, run)
+
+        if Enum.any?(state.runs[run_id].sessions, &MapSet.member?(state.unlisted, &1)) do
+          schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
+        else
+          evaluate_known(state, run_id)
+        end
+    end
+  end
+
+  # A run whose sessions are all known is decided, or settled once aborted. Until the subagents of each are listed,
+  # a subagent started while the stream was down may still work: deciding could settle the run under it, and an
+  # abort would not interrupt it.
+  defp list_again(state, run) do
+    adopt_children(state, Enum.filter(run.sessions, &MapSet.member?(state.unlisted, &1)))
+  end
+
+  defp evaluate_known(state, run_id) do
+    run = state.runs[run_id]
+
+    cond do
       run.aborted -> finish_abort(state, run_id)
       Enum.any?(run.questions, fn {_, q} -> !q["answered"] end) -> state
       true -> decide_when_idle(state, run_id, run)
@@ -834,6 +861,7 @@ defmodule Conductor.OpenCode.Runner do
 
   defp settle(state, run_id, settled) do
     run = %{state.runs[run_id] | status: :settled, settled: settled}
+    state = %{state | unlisted: MapSet.difference(state.unlisted, MapSet.new(run.sessions))}
     state = save(state, run_id, run)
     Server.drop_run(run_id)
     notify(state, {:run_settled, run_id, settled})
@@ -962,6 +990,7 @@ defmodule Conductor.OpenCode.Runner do
             |> track_session(sid, run_id, "sub:" <> (s["title"] || s["agent"] || sid))
           end)
 
+        state = %{state | unlisted: MapSet.delete(state.unlisted, parent)}
         adopt_children(state, rest ++ Enum.map(new, & &1["id"]))
 
       {:error, reason} ->
@@ -969,7 +998,7 @@ defmodule Conductor.OpenCode.Runner do
           "opencode runner could not list the subagents of #{parent}: #{inspect(reason)}"
         )
 
-        adopt_children(state, rest)
+        adopt_children(%{state | unlisted: MapSet.put(state.unlisted, parent)}, rest)
     end
   end
 

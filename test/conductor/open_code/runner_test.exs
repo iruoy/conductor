@@ -350,6 +350,32 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert length(Fake.requests("POST", "/api/session/#{head}/interrupt")) >= 2
   end
 
+  test "an abort waits for the subagents it could not list, and interrupts them too", %{
+    run: run,
+    head: head
+  } do
+    runner = start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    sync()
+
+    # Started while the event stream was down, and the reconnect cannot list it.
+    child = %{"id" => "ses_unlisted", "parentID" => head, "title" => "Subtask #2"}
+    Fake.update(&put_in(&1.sessions["ses_unlisted"], child))
+    Fake.put_messages("ses_unlisted", [Fake.user("msg_sub", "Implement #2")])
+    Fake.update(&Map.put(&1, :list_fails, true))
+    send(runner, :reconnect)
+    sync()
+
+    assert :ok = Runner.abort(run_id)
+    refute_received {:run_settled, ^run_id, _}
+    assert Fake.requests("POST", "/api/session/ses_unlisted/interrupt") == []
+
+    Fake.update(&Map.put(&1, :list_fails, false))
+    assert_receive {:run_settled, ^run_id, %{error: "aborted"}}, 5_000
+    assert [_ | _] = Fake.requests("POST", "/api/session/ses_unlisted/interrupt")
+  end
+
   test "lists the sessions again after a restart when the listing fails", %{run: run, head: head} do
     run_id = run.id
 
