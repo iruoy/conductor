@@ -295,7 +295,11 @@ defmodule Conductor.FakeOpenCode do
     end
   end
 
-  defp respond(conn, "GET", ["api", "session", sid, "form"], _), do: data(conn, forms(sid))
+  defp respond(conn, "GET", ["api", "session", sid, "form"], _) do
+    if get(&Map.get(&1, :forms_fail, false)),
+      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+      else: data(conn, forms(sid))
+  end
 
   defp respond(conn, "GET", ["api", "session", sid, "inbox"], _),
     do: data(conn, get(&Map.get(&1.inbox, sid, [])))

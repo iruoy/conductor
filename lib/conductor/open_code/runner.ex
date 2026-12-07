@@ -302,7 +302,8 @@ defmodule Conductor.OpenCode.Runner do
 
   defp resume_prompt(_run, id, text), do: {:ok, %{id: id, text: text}}
 
-  # A form is answered where it waits. One that went away meanwhile reaches the agent as a message instead.
+  # A form is answered where it waits. One that went away meanwhile reaches the agent as a message instead; when
+  # the server cannot say, the answer fails and can be sent again.
   defp deliver_answer(
          run,
          qid,
@@ -310,17 +311,17 @@ defmodule Conductor.OpenCode.Runner do
          reply
        )
        when is_map(reply) do
-    with {:ok, forms} <- Client.forms(session),
-         true <- Enum.any?(forms, &(&1["id"] == form)) do
-      with {:ok, _} <- Client.reply_form(session, form, reply), do: :ok
-    else
-      _gone ->
+    with {:ok, forms} <- Client.forms(session) do
+      if Enum.any?(forms, &(&1["id"] == form)) do
+        with {:ok, _} <- Client.reply_form(session, form, reply), do: :ok
+      else
         answer_by_message(
           session || run.head,
           qid,
           question,
           Feed.reply_text(question["form"], reply)
         )
+      end
     end
   end
 
@@ -364,6 +365,11 @@ defmodule Conductor.OpenCode.Runner do
     end
 
     {:noreply, state}
+  end
+
+  def handle_info({:collect_forms, sid}, state) do
+    state = %{state | timers: Map.delete(state.timers, {:forms, sid})}
+    {:noreply, collect_forms(state, sid)}
   end
 
   def handle_info({:evaluate, run_id}, state) do
@@ -531,7 +537,13 @@ defmodule Conductor.OpenCode.Runner do
         end
       end)
     else
-      _ -> state
+      # The form event may have been the only sign of the question: look again later.
+      {:error, reason} ->
+        Logger.warning("opencode runner: cannot read the forms of #{sid}: #{inspect(reason)}")
+        schedule(state, {:forms, sid}, {:collect_forms, sid}, @evaluate_retry)
+
+      _ ->
+        state
     end
   end
 

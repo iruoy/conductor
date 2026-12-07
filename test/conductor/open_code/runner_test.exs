@@ -150,6 +150,39 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
   end
 
+  test "looks for a question again when its form cannot be read", %{run: run} do
+    start_runner()
+    run_id = run.id
+    Fake.update(&Map.put(&1, :forms_fail, true))
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:ask]", @models)
+    sync()
+    assert Runs.list_questions(run_id) == []
+
+    Fake.update(&Map.put(&1, :forms_fail, false))
+    eventually(fn -> assert [%{qid: "frm_" <> _}] = Runs.list_questions(run_id) end)
+  end
+
+  test "does not answer a form by message when it cannot tell whether the form is open", %{
+    run: run,
+    head: head
+  } do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:ask]", @models)
+    sync()
+    [%{qid: qid}] = Runs.list_questions(run_id)
+    prompts = length(Fake.requests("POST", "/api/session/#{head}/prompt"))
+
+    Fake.update(&Map.put(&1, :forms_fail, true))
+    assert {:error, _} = Runner.answer(run_id, qid, %{"q0" => "Postgres"})
+    assert length(Fake.requests("POST", "/api/session/#{head}/prompt")) == prompts
+    assert %{status: :waiting_for_input} = Runner.runs()[run_id]
+
+    Fake.update(&Map.put(&1, :forms_fail, false))
+    assert :ok = Runner.answer(run_id, qid, %{"q0" => "Postgres"})
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id
