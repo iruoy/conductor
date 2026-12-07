@@ -56,20 +56,24 @@ defmodule ConductorWeb.ProviderComponents do
             <tr class="text-[11px] uppercase tracking-wide text-fg-secondary">
               <th>Provider</th>
               <th>Login</th>
-              <th>Kind</th>
               <th></th>
             </tr>
           </thead>
           <tbody>
             <tr :if={@connected == [] and is_nil(@integrations_error)}>
-              <td colspan="4" class="text-center text-fg-secondary">No provider connected yet.</td>
+              <td colspan="3" class="text-center text-fg-secondary">No provider connected yet.</td>
             </tr>
             <%= for integration <- @connected, connection <- integration["connections"] do %>
               <tr id={"connection-#{connection_key(integration, connection)}"}>
                 <td class="font-medium">{integration["name"]}</td>
                 <td>
-                  <span class={connection["type"] == "env" && "font-mono"}>
-                    {connection["label"] || connection["name"]}
+                  {connection_kind(connection)}
+                  <span
+                    :if={detail = connection_detail(integration, connection)}
+                    id={"connection-detail-#{connection_key(integration, connection)}"}
+                    class={["text-fg-secondary", connection["type"] == "env" && "font-mono"]}
+                  >
+                    · {detail}
                   </span>
                   <span
                     :if={connection["status"]}
@@ -79,7 +83,6 @@ defmodule ConductorWeb.ProviderComponents do
                     needs a new login
                   </span>
                 </td>
-                <td class="text-fg-secondary">{connection_kind(connection)}</td>
                 <td class="text-right">
                   <%= if connection["type"] == "credential" do %>
                     <button
@@ -362,11 +365,26 @@ defmodule ConductorWeb.ProviderComponents do
 
   defp provider_option(integration), do: integration["name"]
 
-  defp connection_kind(%{"type" => "env"}), do: "environment variable"
+  defp connection_kind(%{"type" => "env"}), do: "Environment variable"
   defp connection_kind(%{"method" => "key"}), do: "API key"
-  defp connection_kind(%{"method" => "oauth"}), do: "sign-in"
-  defp connection_kind(%{"method" => "external"}), do: "another tool's login"
-  defp connection_kind(_connection), do: ""
+  defp connection_kind(%{"method" => "oauth"}), do: "Sign-in"
+  defp connection_kind(%{"method" => "external"}), do: "Another tool's login"
+  defp connection_kind(_connection), do: "Login"
+
+  # What tells a login apart, when it says more than its provider and kind: the variable's name, or a label of
+  # its own (opencode labels a login with its provider's name or "API key" by default).
+  defp connection_detail(_integration, %{"type" => "env", "name" => name}), do: name
+
+  defp connection_detail(integration, %{"label" => label} = connection) when is_binary(label) do
+    if String.downcase(label) in [
+         String.downcase(integration["name"] || ""),
+         String.downcase(connection_kind(connection))
+       ],
+       do: nil,
+       else: label
+  end
+
+  defp connection_detail(_integration, _connection), do: nil
 
   defp connection_key(integration, %{"type" => "credential", "id" => id}),
     do: "#{integration["id"]}-#{id}"

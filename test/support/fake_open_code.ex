@@ -500,7 +500,11 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "POST", ["api", "integration", id, "connect", "external"], _) do
-    update(&add_connection(&1, id, "External login", "external"))
+    # opencode labels it with the provider's name.
+    name =
+      get(fn state -> Enum.find_value(state.integrations, &(&1["id"] == id && &1["name"])) end)
+
+    update(&add_connection(&1, id, name, "external"))
     data(conn, %{})
   end
 

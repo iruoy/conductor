@@ -91,7 +91,9 @@ defmodule ConductorWeb.ProvidersTest do
     assert [%{"methodID" => "claude-login"}] =
              Fake.requests("POST", "/api/integration/claude-agent/connect/external")
 
-    assert has_element?(view, "[id^='connection-claude-agent-']")
+    # The row says what kind of login it is, without repeating the provider's name as its label.
+    assert has_element?(view, "[id^='connection-claude-agent-']", "Another tool's login")
+    refute has_element?(view, "[id^='connection-detail-claude-agent-']")
   end
 
   test "names the environment variable of a provider that only reads one", %{conn: conn} do
@@ -120,7 +122,7 @@ defmodule ConductorWeb.ProvidersTest do
     send(view.pid, :poll_sign_in)
 
     refute has_element?(view, "#oauth-attempt")
-    assert has_element?(view, "[id^='connection-openai-']", "Signed in")
+    assert has_element?(view, "[id^='connection-detail-openai-']", "Signed in")
     assert has_element?(view, "#flash-info", "OpenAI connected")
   end
 
