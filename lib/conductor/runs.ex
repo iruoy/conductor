@@ -203,6 +203,7 @@ defmodule Conductor.Runs do
         :fail,
         :set_workspace_path,
         :set_branch,
+        :set_models,
         :set_classifications,
         :clear_workspace
       ] do

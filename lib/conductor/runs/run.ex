@@ -123,6 +123,10 @@ defmodule Conductor.Runs.Run do
       accept [:branch]
     end
 
+    update :set_models do
+      accept [:models]
+    end
+
     update :clear_workspace do
       accept []
       change set_attribute(:workspace_path, nil)

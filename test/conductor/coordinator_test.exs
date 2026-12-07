@@ -59,6 +59,21 @@ defmodule Conductor.CoordinatorTest do
     assert git!(run.workspace_path, ["rev-parse", "--abbrev-ref", "HEAD"]) == "feature/4"
   end
 
+  test "a run from the pi runner is provisioned again with the configured models", %{
+    tmp_dir: dir,
+    project: project
+  } do
+    pi = %{"head" => %{"provider" => "anthropic", "modelId" => "claude-fable-5-2"}}
+    run_fixture(project, "shop-11", %{status: :running, models: pi})
+    start_workers(dir)
+    await_runner_run("shop-11-1")
+
+    assert Runs.get_run!("shop-11-1").models["head"] == %{
+             "providerID" => "faux",
+             "id" => "faux-1"
+           }
+  end
+
   test "a failed run goes on where it stopped, in the same attempt and workspace", %{
     tmp_dir: dir,
     project: project

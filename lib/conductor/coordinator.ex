@@ -291,16 +291,17 @@ defmodule Conductor.Coordinator do
          {:ok, run} <- Runs.set_branch(run, %{branch: ws.branch}),
          :ok <- record_setup(run, ws.setup_output),
          # A run that is provisioned again keeps the models it started with: its subagents are declared on them,
-         # and the settings may have changed since.
+         # and the settings may have changed since. A run from the pi runner kept models opencode cannot use.
          models when is_map(models) <-
-           run.models || Config.run_models(Config.get_settings()) ||
+           kept_models(run) || Config.run_models(Config.get_settings()) ||
              {:error, "no head model configured"},
          _ <- Conductor.Classification.persist(run),
          prompt = Prompt.render(run.issue_snapshot, project, ws.branch, ws.base, run.id),
          # Setup is complete before the runner reports on the run: its first state can arrive before
-         # start_run returns, so advancing after it would lose that. The models are kept on the run in the step
-         # that sends them.
-         _ <- Runs.provision_end(Runs.get_run!(run_id), %{models: models}),
+         # start_run returns, so advancing after it would lose that. The models are kept on the run before
+         # they are sent.
+         {:ok, _} <- Runs.set_models(Runs.get_run!(run_id), %{models: models}),
+         _ <- Runs.provision_end(Runs.get_run!(run_id)),
          {:ok, _} <- Runner.start_run(run.id, ws.path, prompt, models) do
       case Runs.get_run!(run_id) do
         %Run{status: :failed} -> Runner.abort(run_id)
@@ -470,4 +471,12 @@ defmodule Conductor.Coordinator do
 
     "#{summary}\n\nCloses ##{GitHub.number(run.issue_key)}\n\n---\nOpened by Conductor (run #{run.id})."
   end
+
+  # The models a run started with, when they are opencode model references with a head model.
+  defp kept_models(%{models: models}) when is_map(models) do
+    {:ok, models} = Conductor.Config.Models.cast_stored(models, [])
+    if models["head"], do: models
+  end
+
+  defp kept_models(_run), do: nil
 end
