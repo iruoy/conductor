@@ -21,6 +21,17 @@ defmodule Conductor.OpenCode.FeedTest do
 
     assert Feed.outcome(working ++ [%{"type" => "idle", "outcome" => "interrupted"}]) ==
              :interrupted
+
+    # The answer of an earlier turn does not end the turn after it.
+    resumed =
+      @messages ++
+        [
+          %{"type" => "user", "text" => "Rename the function"},
+          %{"type" => "assistant", "finish" => "stop", "content" => []},
+          %{"type" => "idle", "outcome" => "succeeded"}
+        ]
+
+    assert Feed.last_answer(resumed) == nil
   end
 
   test "drops provider-native data from messages and their parts" do

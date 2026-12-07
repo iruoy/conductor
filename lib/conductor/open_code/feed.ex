@@ -30,10 +30,14 @@ defmodule Conductor.OpenCode.Feed do
     end)
   end
 
-  @doc "The text of the session's last answer, or `nil` when it has none."
+  @doc """
+  The text of the session's last answer since it was last told something, or `nil` when it has none: an answer
+  from an earlier turn does not end this one.
+  """
   def last_answer(messages) do
     messages
     |> Enum.reverse()
+    |> Enum.take_while(&(&1["type"] != "user"))
     |> Enum.find_value(fn
       %{"type" => "assistant", "content" => content} ->
         text =
