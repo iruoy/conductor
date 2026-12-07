@@ -346,6 +346,8 @@ defmodule Conductor.OpenCode.Runner do
       Runs.set_run_state(run_id, :running)
 
       # The session may be one a start before a restart made, which finished meanwhile: nothing else would decide it.
+      # Its subagents may still work, so evaluate lists them first, as it does for a listing that failed.
+      state = %{state | unlisted: MapSet.put(state.unlisted, head)}
       {{:ok, :running}, state |> refresh(head) |> evaluate(run_id)}
     else
       {:error, _} = error ->
@@ -723,7 +725,9 @@ defmodule Conductor.OpenCode.Runner do
         state = list_again(state, run_id, run)
 
         if Enum.any?(state.runs[run_id].sessions, &MapSet.member?(state.unlisted, &1)) do
-          schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
+          state
+          |> resume_interrupted_head(run_id)
+          |> schedule({:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
         else
           evaluate_known(state, run_id)
         end
@@ -739,6 +743,20 @@ defmodule Conductor.OpenCode.Runner do
 
     (state.runs[run_id].sessions -- run.sessions)
     |> Enum.reduce(state, &(&2 |> refresh(&1) |> collect_forms(&1)))
+  end
+
+  # A head an opencode restart interrupted goes on meanwhile: resuming settles nothing, and a resume of the same stop
+  # sent again is the same message.
+  defp resume_interrupted_head(state, run_id) do
+    run = state.runs[run_id]
+
+    with false <- run.aborted or run.head in run.stopped,
+         {:ok, messages} <- Client.messages(run.head),
+         :interrupted <- Feed.outcome(messages) do
+      resume_session(run_id, run.head, messages)
+    end
+
+    state
   end
 
   defp evaluate_known(state, run_id) do

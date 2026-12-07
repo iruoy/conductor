@@ -455,12 +455,28 @@ defmodule Conductor.OpenCode.RunnerTest do
       Fake.idle()
     ])
 
+    # A subagent of it still works.
+    child = %{"id" => "ses_working", "parentID" => head, "title" => "Subtask #2"}
+    Fake.update(&put_in(&1.sessions["ses_working"], child))
+    Fake.put_messages("ses_working", [Fake.user("msg_sub", "Implement #2")])
+    Fake.update(&%{&1 | active: MapSet.put(&1.active, "ses_working")})
+
     Fake.update(&Map.put(&1, :list_fails, true))
-    start_runner()
+    runner = start_runner()
     sync()
 
-    # The Coordinator starts the run again before the runner has listed the sessions.
+    # The Coordinator starts the run again before the runner has listed the sessions: it is not decided while
+    # its subagents cannot be listed, nor while the one found still works.
     assert {:ok, :running} = Runner.start_run(run_id, @cwd, "Implement #1", @models)
+    sync()
+    refute_received {:run_settled, ^run_id, _}
+
+    Fake.update(&Map.put(&1, :list_fails, false))
+    eventually(fn -> assert Runner.run_of_session("ses_working") == run_id end)
+    refute_receive {:run_settled, ^run_id, _}, 300
+
+    Fake.update(&%{&1 | active: MapSet.delete(&1.active, "ses_working")})
+    send(runner, {:evaluate, run_id})
     assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
   end
 
