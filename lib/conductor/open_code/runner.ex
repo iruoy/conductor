@@ -720,7 +720,7 @@ defmodule Conductor.OpenCode.Runner do
         state
 
       true ->
-        state = list_again(state, run)
+        state = list_again(state, run_id, run)
 
         if Enum.any?(state.runs[run_id].sessions, &MapSet.member?(state.unlisted, &1)) do
           schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
@@ -733,8 +733,12 @@ defmodule Conductor.OpenCode.Runner do
   # A run whose sessions are all known is decided, or settled once aborted. Until the subagents of each are listed,
   # a subagent started while the stream was down may still work: deciding could settle the run under it, and an
   # abort would not interrupt it.
-  defp list_again(state, run) do
-    adopt_children(state, Enum.filter(run.sessions, &MapSet.member?(state.unlisted, &1)))
+  # Subagents found this way are read like those catch-up finds: their messages, and the questions they wait on.
+  defp list_again(state, run_id, run) do
+    state = adopt_children(state, Enum.filter(run.sessions, &MapSet.member?(state.unlisted, &1)))
+
+    (state.runs[run_id].sessions -- run.sessions)
+    |> Enum.reduce(state, &(&2 |> refresh(&1) |> collect_forms(&1)))
   end
 
   defp evaluate_known(state, run_id) do

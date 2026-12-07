@@ -376,6 +376,35 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert [_ | _] = Fake.requests("POST", "/api/session/ses_unlisted/interrupt")
   end
 
+  test "asks the question of a subagent it found only when listing again", %{run: run, head: head} do
+    runner = start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    sync()
+
+    # Started while the event stream was down, already waiting on a form, and the reconnect cannot list it.
+    child = %{"id" => "ses_asking", "parentID" => head, "title" => "Subtask #2"}
+
+    form = %{
+      "id" => "frm_child",
+      "sessionID" => "ses_asking",
+      "fields" => [%{"key" => "q0", "type" => "text", "title" => "Which database?"}]
+    }
+
+    Fake.update(&put_in(&1.sessions["ses_asking"], child))
+    Fake.put_messages("ses_asking", [Fake.user("msg_sub", "Implement #2")])
+    Fake.put_forms("ses_asking", [form])
+    Fake.update(&Map.put(&1, :list_fails, true))
+    send(runner, :reconnect)
+    sync()
+    assert Runs.list_questions(run_id) == []
+
+    # Listed on the next try: its conversation and its question reach Phoenix.
+    Fake.update(&Map.put(&1, :list_fails, false))
+    eventually(fn -> assert [%{qid: "frm_child"}] = Runs.list_questions(run_id) end)
+    assert "ses_asking" in Enum.map(Runs.conversations(run_id), &elem(&1, 0))
+  end
+
   test "lists the sessions again after a restart when the listing fails", %{run: run, head: head} do
     run_id = run.id
 
