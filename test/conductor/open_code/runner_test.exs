@@ -133,6 +133,23 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
   end
 
+  test "decides again later when the head's messages cannot be read", %{run: run, head: head} do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    sync()
+
+    Fake.update(&(&1 |> Map.put(:messages_fail, true) |> Map.put(:active, MapSet.new())))
+    Fake.append(head, [Fake.assistant("All done.\n\nDONE"), Fake.idle()])
+    Fake.emit(head, "session.execution.succeeded", %{"sessionID" => head})
+    sync()
+    refute_received {:run_settled, _, _}
+
+    # No event comes after the head's last one: the retry decides the run.
+    Fake.update(&Map.put(&1, :messages_fail, false))
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id

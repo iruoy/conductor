@@ -593,9 +593,10 @@ defmodule Conductor.OpenCode.Runner do
             end
         end
 
+      # The head's last event may have come already, so nothing else would decide the run: ask again later.
       {:error, reason} ->
         Logger.warning("opencode runner: cannot read #{run_id}: #{inspect(reason)}")
-        state
+        schedule(state, {:evaluate, run_id}, {:evaluate, run_id}, @evaluate_retry)
     end
   end
 

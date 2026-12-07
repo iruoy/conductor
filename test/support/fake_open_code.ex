@@ -283,31 +283,9 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "GET", ["api", "session", sid, "message"], params) do
-    {order, after_id} =
-      case params["cursor"] do
-        nil ->
-          {params["order"] || "desc", nil}
-
-        cursor ->
-          cursor |> Base.url_decode64!() |> JSON.decode!() |> then(&{&1["order"], &1["id"]})
-      end
-
-    list = if order == "asc", do: messages(sid), else: Enum.reverse(messages(sid))
-
-    list =
-      if after_id,
-        do: list |> Enum.drop_while(&(&1["id"] != after_id)) |> Enum.drop(1),
-        else: list
-
-    page = Enum.take(list, String.to_integer(params["limit"] || "50"))
-
-    next =
-      case List.last(page) do
-        nil -> nil
-        last -> Base.url_encode64(JSON.encode!(%{"id" => last["id"], "order" => order}))
-      end
-
-    Req.Test.json(conn, %{"data" => page, "cursor" => %{"previous" => nil, "next" => next}})
+    if get(&Map.get(&1, :messages_fail, false)),
+      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+      else: message_page(conn, sid, params)
   end
 
   defp respond(conn, "GET", ["api", "session", sid, "message", id], _) do
@@ -370,6 +348,35 @@ defmodule Conductor.FakeOpenCode do
   defp respond(conn, "POST", ["api", "location", "reload"], _), do: data(conn, %{})
 
   defp respond(conn, _method, _path, _body), do: not_found(conn)
+
+  # One page of a session's messages, by opencode's cursor rules.
+  defp message_page(conn, sid, params) do
+    {order, after_id} =
+      case params["cursor"] do
+        nil ->
+          {params["order"] || "desc", nil}
+
+        cursor ->
+          cursor |> Base.url_decode64!() |> JSON.decode!() |> then(&{&1["order"], &1["id"]})
+      end
+
+    list = if order == "asc", do: messages(sid), else: Enum.reverse(messages(sid))
+
+    list =
+      if after_id,
+        do: list |> Enum.drop_while(&(&1["id"] != after_id)) |> Enum.drop(1),
+        else: list
+
+    page = Enum.take(list, String.to_integer(params["limit"] || "50"))
+
+    next =
+      case List.last(page) do
+        nil -> nil
+        last -> Base.url_encode64(JSON.encode!(%{"id" => last["id"], "order" => order}))
+      end
+
+    Req.Test.json(conn, %{"data" => page, "cursor" => %{"previous" => nil, "next" => next}})
+  end
 
   defp not_found(conn),
     do: conn |> Plug.Conn.put_status(404) |> Req.Test.json(%{"error" => "not found"})
