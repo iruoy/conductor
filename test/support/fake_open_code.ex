@@ -325,9 +325,9 @@ defmodule Conductor.FakeOpenCode do
   end
 
   defp respond(conn, "POST", ["api", "session", sid, "prompt"], body) do
-    conn = data(conn, Map.put(body, "sessionID", sid))
-    script(sid, body)
-    conn
+    if get(&Map.get(&1, :prompt_fails, false)),
+      do: conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"error" => "unavailable"}),
+      else: prompt(conn, sid, body)
   end
 
   defp respond(conn, "POST", ["api", "session", sid, "interrupt"], _) do
@@ -386,6 +386,12 @@ defmodule Conductor.FakeOpenCode do
       end
 
     Req.Test.json(conn, %{"data" => page, "cursor" => %{"previous" => nil, "next" => next}})
+  end
+
+  defp prompt(conn, sid, body) do
+    conn = data(conn, Map.put(body, "sessionID", sid))
+    script(sid, body)
+    conn
   end
 
   defp not_found(conn),

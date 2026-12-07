@@ -261,6 +261,39 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
   end
 
+  test "tries again to resume an interrupted session when the server does not take the prompt", %{
+    run: run,
+    head: head
+  } do
+    run_id = run.id
+
+    session = %{
+      "id" => head,
+      "location" => %{"directory" => @cwd},
+      "metadata" => %{
+        "conductor" => %{"run_id" => run_id, "status" => "running", "models" => @models}
+      }
+    }
+
+    Fake.update(&put_in(&1.sessions[head], session))
+
+    Fake.put_messages(head, [
+      Fake.user("msg_start" <> Base.encode16(run_id, case: :lower), "Implement #1"),
+      Fake.assistant("Half", %{"time" => %{"created" => 1}})
+    ])
+
+    Fake.update(&Map.put(&1, :prompt_fails, true))
+    start_runner()
+    sync()
+    refute_received {:run_settled, _, _}
+
+    Fake.update(&Map.put(&1, :prompt_fails, false))
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 5_000
+    # The refused prompt, then the retry.
+    assert [%{"resume" => true}, %{"resume" => true}] =
+             Fake.requests("POST", "/api/session/#{head}/prompt")
+  end
+
   test "fails a run when its execution fails, or the agent says so", %{run: run} do
     start_runner()
     run_id = run.id

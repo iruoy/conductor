@@ -391,6 +391,15 @@ defmodule Conductor.OpenCode.Runner do
     {:noreply, collect_forms(state, sid)}
   end
 
+  def handle_info({:resume_interrupted, run_id}, state) do
+    state = %{state | timers: Map.delete(state.timers, {:resume, run_id})}
+
+    case state.runs[run_id] do
+      %{status: status} when status != :settled -> {:noreply, resume_interrupted(state, run_id)}
+      _ -> {:noreply, state}
+    end
+  end
+
   def handle_info({:evaluate, run_id}, state) do
     state = %{state | timers: Map.delete(state.timers, {:evaluate, run_id})}
     {:noreply, evaluate(state, run_id)}
@@ -764,23 +773,48 @@ defmodule Conductor.OpenCode.Runner do
     Server.put_run(run_id, run.models)
     state = Enum.reduce(run.sessions, state, &refresh(&2, &1))
     state = drop_gone_forms(state, run_id)
-
-    active =
-      case Client.active_sessions() do
-        {:ok, active} when is_map(active) -> active
-        _ -> %{}
-      end
-
-    for session <- run.sessions, not Map.has_key?(active, session) do
-      with {:ok, messages} <- Client.messages(session),
-           true <- Feed.interrupted?(messages) do
-        Logger.info("opencode runner: resuming #{run_id} session #{session}")
-        Client.prompt(session, %{id: new_message_id(), text: "", resume: true})
-      end
-    end
-
+    state = resume_interrupted(state, run_id)
     state = Enum.reduce(run.sessions, state, &collect_forms(&2, &1))
     evaluate(state, run_id)
+  end
+
+  # Resumes the sessions of the run that the server left interrupted. Nothing else would wake them, so when the
+  # server cannot say or does not take the prompt, it tries again later; a resumed session is active, or no longer
+  # interrupted, the next time.
+  defp resume_interrupted(state, run_id) do
+    run = state.runs[run_id]
+
+    failures =
+      case Client.active_sessions() do
+        {:ok, active} when is_map(active) ->
+          for session <- run.sessions,
+              not Map.has_key?(active, session),
+              {:error, reason} <- [resume_if_interrupted(run_id, session)],
+              do: reason
+
+        other ->
+          [other]
+      end
+
+    if failures == [] or run.status == :settled do
+      state
+    else
+      Logger.warning("opencode runner: cannot resume #{run_id} yet: #{inspect(failures)}")
+      schedule(state, {:resume, run_id}, {:resume_interrupted, run_id}, @evaluate_retry)
+    end
+  end
+
+  defp resume_if_interrupted(run_id, session) do
+    with {:ok, messages} <- Client.messages(session) do
+      if Feed.interrupted?(messages) do
+        Logger.info("opencode runner: resuming #{run_id} session #{session}")
+
+        with {:ok, _} <- Client.prompt(session, %{id: new_message_id(), text: "", resume: true}),
+             do: :ok
+      else
+        :ok
+      end
+    end
   end
 
   defp drop_gone_forms(state, run_id) do
