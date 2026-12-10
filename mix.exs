@@ -73,7 +73,7 @@ defmodule Conductor.MixProject do
       {:makeup_elixir, "~> 1.0"},
       {:makeup_html, "~> 1.0"},
       {:makeup_eex, "~> 2.0"},
-      {:makeup_syntect, "~> 0.1.4"}
+      {:makeup_syntect, "~> 0.2.0"}
     ]
   end
 
