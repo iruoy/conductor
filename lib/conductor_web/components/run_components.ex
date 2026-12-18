@@ -614,6 +614,10 @@ defmodule ConductorWeb.RunComponents do
     default: nil,
     doc: "what a shell command that has ended exited with"
 
+  attr :background, :boolean,
+    default: false,
+    doc: "whether the command continued in the background"
+
   attr :body, :boolean, default: true, doc: "whether the inner block has something to show"
   slot :inner_block, doc: "what the tool shows besides its output, as the list of a todo update"
 
@@ -726,6 +730,9 @@ defmodule ConductorWeb.RunComponents do
   defp tool_status(%{streaming: true}),
     do: %{state: "running", text: "running", color: "text-chip-info-fg"}
 
+  defp tool_status(%{background: true}),
+    do: %{state: "background", text: "background", color: "text-chip-info-fg"}
+
   defp tool_status(%{exit_code: 0}),
     do: %{state: "ok", text: "exit 0", color: "text-chip-success-fg"}
 
@@ -798,19 +805,16 @@ defmodule ConductorWeb.RunComponents do
     args = if is_map(state["input"]), do: state["input"], else: %{}
     result = Conductor.Text.printable(Feed.text(state["content"]))
     error = get_in(state, ["error", "message"])
-    exit_code = if name == "shell" and status == "completed", do: shell_exit(state)
+    shell = if name == "shell" and status == "completed", do: shell_result(state)
 
-    # A running command shows what it put out last; a result shows from its start.
     output =
-      cond do
-        status in ["streaming", "running", "pending"] ->
-          assigns.output |> Conductor.Text.printable() |> tail_text(@output_max)
+      if status in ["streaming", "running", "pending"] do
+        assigns.output |> Conductor.Text.printable() |> tail_text(@output_max)
+      else
+        text =
+          if error, do: Enum.join(Enum.reject([result, error], &blank?/1), "\n"), else: result
 
-        error ->
-          truncate(Enum.join(Enum.reject([result, error], &blank?/1), "\n"), @output_max)
-
-        true ->
-          truncate(result, @output_max)
+        tool_output(name, text)
       end
 
     assigns =
@@ -821,8 +825,9 @@ defmodule ConductorWeb.RunComponents do
         diff: if(name == "edit" and status == "completed", do: edit_diff(args)),
         streaming: status in ["streaming", "running", "pending"],
         done: status == "completed",
-        error: status == "error" or (is_integer(exit_code) and exit_code != 0),
-        exit_code: exit_code,
+        error: status == "error" or shell_failed?(shell),
+        exit_code: if(is_integer(shell), do: shell),
+        background: shell == :background,
         duration: tool_duration(part["time"]),
         todos: if(name == "todowrite", do: List.wrap(args["todos"]))
       )
@@ -840,6 +845,7 @@ defmodule ConductorWeb.RunComponents do
       done={@done}
       error={@error}
       exit_code={@exit_code}
+      background={@background}
       duration_ms={@duration}
       body={@body?}
     >
@@ -881,19 +887,39 @@ defmodule ConductorWeb.RunComponents do
   defp todo_color("in_progress"), do: "text-chip-info-fg"
   defp todo_color(_status), do: "text-fg-tertiary"
 
-  # A shell command's exit status: from its metadata, or from the "Exit code: N" line that ends its result.
-  defp shell_exit(state) do
-    case get_in(state, ["metadata", "exit"]) do
-      code when is_integer(code) ->
-        code
+  # Keep the command's last lines (often the failure or test summary) as well as its first lines.
+  defp tool_output("shell", text) when byte_size(text) > @output_max do
+    half = div(@output_max, 2)
 
-      _ ->
+    Conductor.Text.first_bytes(text, half) <>
+      "\n… (truncated)\n" <> Conductor.Text.last_bytes(text, half)
+  end
+
+  defp tool_output(_name, text), do: truncate(text, @output_max)
+
+  # OpenCode can complete the tool call while its command continues in the background.
+  defp shell_result(state) do
+    meta = state["metadata"] || %{}
+
+    cond do
+      meta["status"] == "running" ->
+        :background
+
+      meta["timeout"] || meta["killed"] || meta["signal"] ->
+        :failed
+
+      is_integer(meta["exit"]) ->
+        meta["exit"]
+
+      true ->
         case Regex.run(~r/(?:\A|\n)Exit code: (-?\d+)\s*\z/, Feed.text(state["content"])) do
           [_, code] -> String.to_integer(code)
-          nil -> 0
+          nil -> nil
         end
     end
   end
+
+  defp shell_failed?(result), do: result == :failed or (is_integer(result) and result != 0)
 
   @doc "What an edit changed, as a diff of the text it replaced and the text it put in its place."
   def edit_diff(%{"oldString" => old, "newString" => new} = args)
@@ -1277,7 +1303,7 @@ defmodule ConductorWeb.RunComponents do
   defp failed_call?(%{"state" => %{"status" => "error"}}), do: true
 
   defp failed_call?(%{"name" => "shell", "state" => %{"status" => "completed"} = state}),
-    do: shell_exit(state) != 0
+    do: shell_failed?(shell_result(state))
 
   defp failed_call?(_call), do: false
 

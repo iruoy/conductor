@@ -185,8 +185,18 @@ defmodule ConductorWeb.RunComponentsTest do
     test "the status a tool shows follows its state" do
       read = fn state -> %{"type" => "tool", "id" => "t1", "name" => "read", "state" => state} end
 
+      command = fn meta ->
+        put_in(shell("t1", "mix test", "", nil), ["state", "metadata"], meta)
+      end
+
       for {part, status} <- [
             {shell("t1", "mix test", "6 tests, 0 failures", 0), {"ok", "exit 0"}},
+            {command.(%{"status" => "running", "shellID" => "sh_1"}),
+             {"background", "background"}},
+            {command.(%{"timeout" => true}), {"error", "failed"}},
+            {command.(%{"signal" => "SIGTERM"}), {"error", "failed"}},
+            {command.(%{"killed" => true}), {"error", "failed"}},
+            {command.(%{}), {"ok", "done"}},
             # Without metadata, the line opencode ends a failed command's result with says it.
             {shell("t1", "mix test", "1 failure\nExit code: 2", nil), {"error", "exit 2"}},
             {%{
@@ -210,6 +220,16 @@ defmodule ConductorWeb.RunComponentsTest do
         {state, label} = status
         assert text(show(answer("msg_a", [part])), "[data-tool-status=#{state}]") == label
       end
+    end
+
+    test "long shell output keeps the start and the final diagnostic without splitting characters" do
+      output = "Start\n" <> String.duplicate("🟠", 3000) <> "\nLast failure"
+      html = show(answer("msg_a", [shell("t1", "mix test", output, 1)]))
+      shown = text(html, "#tool-t1-output")
+      assert String.starts_with?(shown, "Start")
+      assert shown =~ "… (truncated)"
+      assert String.ends_with?(shown, "Last failure")
+      refute shown =~ "�"
     end
 
     test "a command shows its call and output; a long call is shown whole under the header" do
