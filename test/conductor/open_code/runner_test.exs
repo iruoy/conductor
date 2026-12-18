@@ -623,6 +623,29 @@ defmodule Conductor.OpenCode.RunnerTest do
     assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}
   end
 
+  test "an active grandchild keeps the run open after its parent finishes", %{
+    run: run,
+    head: head
+  } do
+    start_runner()
+    run_id = run.id
+    {:ok, _} = Runner.start_run(run_id, @cwd, "Implement #1 [fake:hang]", @models)
+    Fake.add_subagent(run_id, "ses_child", "Subtask")
+    Fake.add_child("ses_child", "ses_nested", "Verify changes")
+    Fake.update(&%{&1 | active: MapSet.new(["ses_nested"])})
+    Fake.emit("ses_nested", "session.execution.started", %{"sessionID" => "ses_nested"})
+    Fake.finish("ses_child", "Finished my part.")
+    Fake.finish(head, "DONE")
+
+    assert Runner.run_of_session("ses_nested") == run_id
+    assert Runner.runs()[run_id].status == :running
+    refute_received {:run_settled, _, _}
+
+    Fake.finish("ses_nested", "Verified.")
+    # Allow the runner's grace period for the head to wake up after its last descendant finishes.
+    assert_receive {:run_settled, ^run_id, %{outcome: "completed"}}, 8_000
+  end
+
   test "opens a question for the agent's form and replies to it", %{run: run, head: head} do
     start_runner()
     run_id = run.id

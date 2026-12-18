@@ -16,9 +16,7 @@ defmodule Conductor.OpenCode.Server do
     the config when the file changes);
   - the `conductor` MCP server Phoenix serves at `/mcp/opencode`, with `set_issue_status`;
   - only the coding tools, `subagent`, `question` and Conductor's MCP tool: no codemode `execute`, no `opencode_*`
-    tools (worktrees, moving a session), no automations and no image or video generation. One exception:
-    `opencode_worktree_remove` asks for an `edit` permission, not its own, so no rule can take it away without
-    taking away file edits too (anomalyco/opencode#61121).
+    tools (worktrees, moving a session), no automations and no image or video generation.
 
   `put_run/2` and `drop_run/1` add and remove a run's subagents.
   """
@@ -38,8 +36,11 @@ defmodule Conductor.OpenCode.Server do
 
   @subagent_system """
   You are a subagent of Conductor's autonomous software engineer. You implement exactly one subtask in a git working
-  tree that other subagents may be editing at the same time: touch only what your subtask needs. When you need a
-  decision you cannot make yourself, stop and answer with a line starting `NEEDS_INPUT:` followed by the question.
+  tree that other subagents may be editing at the same time. Touch only what your subtask needs. If the head
+  assigned you this subtask, you may delegate independent parts to this run's agents. Give each a distinct scope,
+  tell it to leave changes uncommitted, and check its results before committing the subtask together. Agents
+  working on a delegated part cannot delegate again. When you need a decision you cannot make yourself, stop and
+  answer with a line starting `NEEDS_INPUT:` followed by the question.
   Otherwise finish with a short summary of what you changed and how you verified it.
   """
 
@@ -135,11 +136,7 @@ defmodule Conductor.OpenCode.Server do
             description:
               "Implements one #{complexity}-complexity subtask of Conductor run #{run_id}.",
             system: @subagent_system,
-            # Subagents neither delegate further nor ask the human themselves; the head does both.
-            permissions: [
-              %{action: "subagent", resource: "*", effect: "deny"},
-              %{action: "question", resource: "*", effect: "deny"}
-            ]
+            permissions: subagent_permissions(run_id)
           }
           |> put_model(model)
 
@@ -154,11 +151,14 @@ defmodule Conductor.OpenCode.Server do
           description: "Conductor's head agent for one GitHub issue.",
           system: @head_system
         }),
-      # Unattended: nothing may wait for an approval nobody gives.
-      # Codemode's `execute` tool offers opencode's own tools on top of the coding ones; only a permission denies it, a
-      # `tool.use` policy cannot (anomalyco/opencode#56349). Without `execute` they
-      # become plain `opencode_*` tools (worktrees, moving a session), which only a permission turns off; except
-      # `opencode_worktree_remove`, which asks for `edit` and so stays (anomalyco/opencode#61121).
+      # The head delegates a sub-issue, and its agent can split the work once more.
+      "experimental" => %{subagent_depth: 2},
+      # Conductor owns worktrees and sessions. Disable the plugins that manage them, including 2.6's
+      # cross-session prompts. Worktree removal checks `edit`, which our agents need (anomalyco/opencode#61121).
+      "plugins" =>
+        ~w(-opencode.tools -opencode.tool.cross-session -opencode.tool.session-interrupt -opencode.tool.session-search),
+      # Unattended: nothing may wait for an approval nobody gives. Only a permission denies Code Mode's
+      # `execute` tool, a `tool.use` policy cannot (anomalyco/opencode#56349).
       "permissions" => [
         %{action: "*", resource: "*", effect: "allow"},
         %{action: "execute", resource: "*", effect: "deny"},
@@ -179,6 +179,20 @@ defmodule Conductor.OpenCode.Server do
         }
       }
     }
+  end
+
+  # The server shares its agent catalog across concurrent runs. A child can only delegate to this run's
+  # agents. OpenCode uses the last matching permission, and only the head can ask the human.
+  defp subagent_permissions(run_id) do
+    allowed =
+      for complexity <- @complexities,
+          do: %{action: "subagent", resource: subagent(run_id, complexity), effect: "allow"}
+
+    [
+      %{action: "question", resource: "*", effect: "deny"},
+      %{action: "subagent", resource: "*", effect: "deny"}
+      | allowed
+    ]
   end
 
   # In config, an agent's model reference names the model `model` rather than `id`.

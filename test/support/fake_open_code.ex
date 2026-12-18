@@ -206,8 +206,9 @@ defmodule Conductor.FakeOpenCode do
   def settle(run_id, "failed", reason), do: fail(head(run_id), reason)
 
   @doc "Adds a child session to a run's head, as a background `subagent` call would."
-  def add_subagent(run_id, sid, title) do
-    parent = head(run_id)
+  def add_subagent(run_id, sid, title), do: add_child(head(run_id), sid, title)
+
+  def add_child(parent, sid, title) do
     session = get(& &1.sessions[parent])
 
     child = %{

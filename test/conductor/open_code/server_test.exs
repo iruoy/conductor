@@ -20,6 +20,20 @@ defmodule Conductor.OpenCode.ServerTest do
     assert %{mode: "primary"} = agents["conductor"]
   end
 
+  test "a subagent may delegate once more to the same run's agents" do
+    document = Server.config_document(%{"shop-1-1" => %{}, "shop-2-1" => %{}})
+    assert document["experimental"].subagent_depth == 2
+    permissions = document["agents"]["cdr-shop-1-1-high"].permissions
+    assert %{action: "question", resource: "*", effect: "deny"} in permissions
+
+    assert [
+             %{resource: "*", effect: "deny"},
+             %{resource: "cdr-shop-1-1-low", effect: "allow"},
+             %{resource: "cdr-shop-1-1-medium", effect: "allow"},
+             %{resource: "cdr-shop-1-1-high", effect: "allow"}
+           ] = Enum.filter(permissions, &(&1.action == "subagent"))
+  end
+
   test "keeps opencode's own tools, automations and paid generation away from the agent" do
     document = Server.config_document(%{})
 
@@ -27,6 +41,11 @@ defmodule Conductor.OpenCode.ServerTest do
         do: assert(%{action: action, resource: "*", effect: "deny"} in document["permissions"])
 
     assert document["automations"] == false
+
+    for plugin <-
+          ~w(opencode.tools opencode.tool.cross-session opencode.tool.session-interrupt opencode.tool.session-search),
+        do: assert(("-" <> plugin) in document["plugins"])
+
     assert %{action: "tool.use", resource: "generate_*", effect: "deny"} in document["policies"]
   end
 

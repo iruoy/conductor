@@ -168,7 +168,7 @@ defmodule ConductorWeb.OpenCodeMCPTest do
     assert text =~ "status is required"
   end
 
-  test "finds the run of a subagent's session the runner does not know yet", %{conn: conn} do
+  test "finds the run of a nested subagent's session the runner does not know yet", %{conn: conn} do
     Fake.start()
     start_supervised!({Runner, forward_to: self()})
     run = run_fixture(project_fixture(), "shop-1", %{status: :running})
@@ -177,7 +177,9 @@ defmodule ConductorWeb.OpenCodeMCPTest do
     # The subagent's session exists, but the runner has not handled its session.created event.
     sub = %{"id" => "ses_sub1", "parentID" => Fake.head(run.id)}
     Fake.update(&put_in(&1.sessions["ses_sub1"], sub))
-    assert Runner.run_of_session("ses_sub1") == nil
+    nested = %{"id" => "ses_nested", "parentID" => "ses_sub1"}
+    Fake.update(&put_in(&1.sessions["ses_nested"], nested))
+    assert Runner.run_of_session("ses_nested") == nil
 
     call = %{
       jsonrpc: "2.0",
@@ -186,7 +188,7 @@ defmodule ConductorWeb.OpenCodeMCPTest do
       params: %{
         name: "set_issue_status",
         arguments: %{number: 99, status: "Done"},
-        _meta: %{"ai.opencode/sessionID" => "ses_sub1"}
+        _meta: %{"ai.opencode/sessionID" => "ses_nested"}
       }
     }
 

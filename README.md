@@ -87,7 +87,8 @@ Git pushes use the machine's own git credentials (SSH agent or credential helper
 3. The run is an opencode session (`ses_cdr…`, agent `conductor` on the head model). The head agent hands the
    sub-issues to background `subagent` calls (one child session per sub-issue) on the run's own subagents,
    `cdr-<run>-low|medium|high`, whose models follow the sub-issue's Size in the project (XS and S low, M medium, the
-   rest high; "blocked by" dependencies decide the order). It moves sub-issues to the active and the done status
+   rest high; "blocked by" dependencies decide the order). A subagent can delegate part of its work one level
+   further to another of the run's agents. The head moves sub-issues to the active and the done status
    with `conductor_set_issue_status`, an MCP tool Phoenix serves (done also closes the sub-issue), tests, commits,
    pushes, and ends with `DONE` or `FAILED: reason`. Its `question` tool asks a human: the form appears on the run
    page and the agent waits for the reply. A final message without a verdict also becomes a question, whose answer
