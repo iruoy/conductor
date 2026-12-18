@@ -173,6 +173,7 @@ defmodule Conductor.OpenCode.Server do
             type: "remote",
             url: mcp_url(),
             headers: %{"authorization" => "Bearer " <> mcp_token()},
+            protocol: mcp_protocol(),
             codemode: false
           }
         }
@@ -191,6 +192,9 @@ defmodule Conductor.OpenCode.Server do
   end
 
   defp put_model(agent, _ref), do: agent
+
+  @doc "Stateless MCP revision for sharing the connection across worktrees."
+  def mcp_protocol, do: "2026-07-28"
 
   @doc "The bearer token opencode presents to Conductor's MCP endpoint."
   def mcp_token, do: Keyword.fetch!(config(), :mcp_token)

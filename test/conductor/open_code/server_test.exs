@@ -34,8 +34,9 @@ defmodule Conductor.OpenCode.ServerTest do
     endpoint = Application.get_env(:conductor, ConductorWeb.Endpoint)
     on_exit(fn -> Application.put_env(:conductor, ConductorWeb.Endpoint, endpoint) end)
 
-    assert Server.config_document(%{})["mcp"]["servers"]["conductor"].url ==
-             "http://127.0.0.1:#{endpoint[:http][:port]}/mcp/opencode"
+    server = Server.config_document(%{})["mcp"]["servers"]["conductor"]
+    assert server.url == "http://127.0.0.1:#{endpoint[:http][:port]}/mcp/opencode"
+    assert server.protocol == "2026-07-28"
 
     # A release listens everywhere behind its public host; opencode still goes through the loopback.
     Application.put_env(

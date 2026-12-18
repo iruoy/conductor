@@ -4,39 +4,89 @@ defmodule ConductorWeb.OpenCodeMCPTest do
   alias Conductor.FakeOpenCode, as: Fake
   alias Conductor.OpenCode.Runner
 
-  defp rpc(conn, body, token \\ "test-mcp-token") do
+  defp rpc(conn, body, opts \\ []) do
+    params = Map.get(body, :params, %{})
+
+    meta =
+      Map.merge(
+        %{
+          "io.modelcontextprotocol/protocolVersion" => "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities" => %{}
+        },
+        params[:_meta] || %{}
+      )
+
+    name = Keyword.get(opts, :name, params[:name])
+    conn = if name, do: put_req_header(conn, "mcp-name", name), else: conn
+
     conn
-    |> put_req_header("authorization", "Bearer " <> token)
+    |> put_req_header("authorization", "Bearer " <> Keyword.get(opts, :token, "test-mcp-token"))
     |> put_req_header("content-type", "application/json")
-    |> post("/mcp/opencode", JSON.encode!(body))
+    |> put_req_header("mcp-protocol-version", meta["io.modelcontextprotocol/protocolVersion"])
+    |> put_req_header("mcp-method", body.method)
+    |> post("/mcp/opencode", JSON.encode!(Map.put(body, :params, Map.put(params, :_meta, meta))))
   end
 
   test "refuses a caller without the server's token", %{conn: conn} do
-    assert rpc(conn, %{jsonrpc: "2.0", id: 1, method: "ping"}, "wrong").status == 401
+    assert rpc(conn, %{jsonrpc: "2.0", id: 1, method: "ping"}, token: "wrong").status == 401
   end
 
-  test "speaks MCP: initialize, notifications and the tool list", %{conn: conn} do
-    init =
-      rpc(conn, %{
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: %{protocolVersion: "2025-06-18"}
-      })
+  test "refuses browser origins even with a token", %{conn: conn} do
+    conn = put_req_header(conn, "origin", "https://example.com")
+    assert rpc(conn, %{jsonrpc: "2.0", id: 1, method: "ping"}).status == 403
+  end
+
+  test "discovers the stateless MCP server and lists tools independently", %{conn: conn} do
+    discover = rpc(conn, %{jsonrpc: "2.0", id: 1, method: "server/discover"})
 
     assert %{
              "result" => %{
-               "serverInfo" => %{"name" => "conductor"},
+               "resultType" => "complete",
+               "supportedVersions" => ["2026-07-28"],
+               "_meta" => %{"io.modelcontextprotocol/serverInfo" => %{"name" => "conductor"}},
                "capabilities" => %{"tools" => %{}}
              }
-           } = json_response(init, 200)
-
-    assert rpc(build_conn(), %{jsonrpc: "2.0", method: "notifications/initialized"}).status == 202
+           } = json_response(discover, 200)
 
     list = rpc(build_conn(), %{jsonrpc: "2.0", id: 2, method: "tools/list"})
 
-    assert %{"result" => %{"tools" => [%{"name" => "set_issue_status"}]}} =
+    assert %{
+             "result" => %{
+               "cacheScope" => "public",
+               "ttlMs" => 3_600_000,
+               "tools" => [%{"name" => "set_issue_status"}]
+             }
+           } =
              json_response(list, 200)
+  end
+
+  test "reports supported versions and rejects missing metadata", %{conn: conn} do
+    request = %{
+      jsonrpc: "2.0",
+      id: 1,
+      method: "server/discover",
+      params: %{
+        _meta: %{"io.modelcontextprotocol/protocolVersion" => "2025-11-25"}
+      }
+    }
+
+    assert %{"error" => %{"code" => -32022, "data" => %{"supported" => ["2026-07-28"]}}} =
+             json_response(rpc(conn, request), 400)
+
+    invalid = put_in(request.params._meta["io.modelcontextprotocol/clientCapabilities"], nil)
+    assert %{"error" => %{"code" => -32602}} = json_response(rpc(conn, invalid), 400)
+  end
+
+  test "checks the tool name in the headers before dispatch", %{conn: conn} do
+    body = %{jsonrpc: "2.0", id: 1, method: "tools/call", params: %{name: "set_issue_status"}}
+
+    assert %{"error" => %{"code" => -32020}} =
+             json_response(rpc(conn, body, name: "different"), 400)
+  end
+
+  test "rejects the old initialize handshake", %{conn: conn} do
+    assert %{"error" => %{"code" => -32601}} =
+             json_response(rpc(conn, %{jsonrpc: "2.0", id: 1, method: "initialize"}), 404)
   end
 
   test "answers a call from a session outside any run with a tool error", %{conn: conn} do

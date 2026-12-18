@@ -2,7 +2,7 @@
 
 Picks GitHub issues assigned to a runner account, works them with a coding agent in a git working tree, and opens a
 pull request when the agent is done. Ash resources and domains for application data and the run status state machine
-(`Conductor.Runs.Run`), Phoenix LiveView for the UI, [opencode](https://opencode.ai) (v2, `opencode serve`) for the
+(`Conductor.Runs.Run`), Phoenix LiveView for the UI, [opencode](https://opencode.ai) (v2.6, `opencode serve`) for the
 agent, and PostgreSQL for Conductor's application data.
 
 ```
@@ -29,10 +29,8 @@ mix setup
 mix phx.server   # http://localhost:4000, and Conductor's own opencode server on 127.0.0.1:4096
 ```
 
-A database from before the move to opencode (the pi runner's) cannot be migrated: its initial migration was replaced.
-Reset it with `mix ecto.reset`, which drops its runs.
-
-Conductor needs the `opencode` executable (v2) on the `PATH`. It starts its own server with its own config and
+Conductor uses the `opencode` executable on the `PATH` (tested with [2.6.4](https://github.com/anomalyco/opencode/releases/tag/v2.6.4)).
+Run `opencode upgrade` to update it before starting Conductor. It starts its own server with its own config and
 database under `data/opencode`, so its runs stay out of your own opencode history and ignore your global opencode
 setup and the repositories' `.opencode/` config. That database holds its own logins, too: your own `opencode auth
 login` does not reach it. Connect the providers Conductor should use (Claude Agent, OpenAI, OpenCode, ...) under

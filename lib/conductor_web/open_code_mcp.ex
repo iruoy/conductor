@@ -12,6 +12,8 @@ defmodule ConductorWeb.OpenCodeMCP do
   alias Conductor.{GitHub, Runs}
   alias Conductor.OpenCode.{Client, Runner, Server}
 
+  # Discovery and the tool schema are identical in every worktree. Tool results are never cached.
+  @catalog %{ttlMs: 3_600_000, cacheScope: "public"}
   @tool %{
     name: "set_issue_status",
     description:
@@ -33,19 +35,14 @@ defmodule ConductorWeb.OpenCodeMCP do
   @impl true
   def call(%Plug.Conn{method: "POST"} = conn, _opts) do
     # The endpoint parses no bodies (the app has no forms outside LiveView), so this plug reads its own.
-    with true <- authorized?(conn) || :unauthorized,
+    # Only the local opencode process calls this endpoint. No browser origin is allowed.
+    with [] <- get_req_header(conn, "origin"),
+         true <- authorized?(conn) || :unauthorized,
          {:ok, body, conn} <- read_body(conn, length: 1_000_000),
          {:ok, request} <- JSON.decode(body) do
-      case rpc(request) do
-        :notification ->
-          send_resp(conn, 202, "")
-
-        response ->
-          conn
-          |> put_resp_content_type("application/json")
-          |> send_resp(200, JSON.encode!(response))
-      end
+      rpc(conn, request)
     else
+      [_ | _] -> send_resp(conn, 403, "")
       :unauthorized -> send_resp(conn, 401, "")
       _ -> send_resp(conn, 400, "")
     end
@@ -60,29 +57,84 @@ defmodule ConductorWeb.OpenCodeMCP do
     )
   end
 
-  defp rpc(%{"method" => "notifications/" <> _}), do: :notification
+  # OpenCode pools this server across worktrees. Each request carries its own protocol and session.
+  defp rpc(conn, %{"jsonrpc" => "2.0", "method" => method, "id" => id} = request)
+       when is_binary(method) and (is_integer(id) or is_binary(id)) do
+    params = request["params"]
 
-  defp rpc(%{"id" => id, "method" => method} = request) do
-    case method(method, request["params"] || %{}) do
-      {:ok, result} -> %{jsonrpc: "2.0", id: id, result: result}
-      {:error, code, message} -> %{jsonrpc: "2.0", id: id, error: %{code: code, message: message}}
+    with :ok <- validate_request(conn, method, params),
+         {:ok, result} <- method(method, params) do
+      info = %{name: "conductor", version: to_string(Application.spec(:conductor, :vsn))}
+
+      result =
+        Map.merge(result, %{
+          resultType: "complete",
+          _meta: %{"io.modelcontextprotocol/serverInfo" => info}
+        })
+
+      reply(conn, 200, %{jsonrpc: "2.0", id: id, result: result})
+    else
+      {:error, error} ->
+        status = if error.code == -32601, do: 404, else: 400
+        reply(conn, status, %{jsonrpc: "2.0", id: id, error: error})
     end
   end
 
-  defp rpc(_request),
-    do: %{jsonrpc: "2.0", id: nil, error: %{code: -32600, message: "Invalid request"}}
+  defp rpc(conn, _request),
+    do:
+      reply(conn, 400, %{
+        jsonrpc: "2.0",
+        id: nil,
+        error: %{code: -32600, message: "Invalid request"}
+      })
 
-  defp method("initialize", params) do
-    {:ok,
-     %{
-       protocolVersion: params["protocolVersion"] || "2025-06-18",
-       capabilities: %{tools: %{}},
-       serverInfo: %{name: "conductor", version: "1.0.0"}
-     }}
+  defp reply(conn, status, body) do
+    conn |> put_resp_content_type("application/json") |> send_resp(status, JSON.encode!(body))
   end
 
+  defp validate_request(
+         conn,
+         method,
+         %{
+           "_meta" => %{
+             "io.modelcontextprotocol/protocolVersion" => version,
+             "io.modelcontextprotocol/clientCapabilities" => capabilities
+           }
+         } = params
+       )
+       when is_binary(version) and is_map(capabilities) do
+    cond do
+      get_req_header(conn, "mcp-protocol-version") != [version] or
+        get_req_header(conn, "mcp-method") != [method] or
+          (method == "tools/call" and get_req_header(conn, "mcp-name") != [params["name"]]) ->
+        {:error, %{code: -32020, message: "MCP headers do not match request"}}
+
+      version != Server.mcp_protocol() ->
+        {:error,
+         %{
+           code: -32022,
+           message: "Unsupported protocol version",
+           data: %{supported: [Server.mcp_protocol()], requested: version}
+         }}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp validate_request(_, _, _),
+    do: {:error, %{code: -32602, message: "Missing MCP request metadata"}}
+
+  defp method("server/discover", _params),
+    do:
+      {:ok,
+       Map.merge(@catalog, %{
+         supportedVersions: [Server.mcp_protocol()],
+         capabilities: %{tools: %{}}
+       })}
+
   defp method("ping", _params), do: {:ok, %{}}
-  defp method("tools/list", _params), do: {:ok, %{tools: [@tool]}}
+  defp method("tools/list", _params), do: {:ok, Map.put(@catalog, :tools, [@tool])}
 
   defp method("tools/call", %{"name" => "set_issue_status"} = params) do
     session = get_in(params, ["_meta", "ai.opencode/sessionID"])
@@ -102,15 +154,15 @@ defmodule ConductorWeb.OpenCodeMCP do
 
     case result do
       {:ok, text} ->
-        {:ok, %{content: [%{type: "text", text: text}]}}
+        {:ok, %{isError: false, content: [%{type: "text", text: text}]}}
 
       {:error, reason} ->
         {:ok, %{isError: true, content: [%{type: "text", text: Conductor.Reason.text(reason)}]}}
     end
   end
 
-  defp method("tools/call", %{"name" => name}), do: {:error, -32602, "Unknown tool #{name}"}
-  defp method(method, _params), do: {:error, -32601, "Method not found: #{method}"}
+  defp method("tools/call", _params), do: {:error, %{code: -32602, message: "Unknown tool"}}
+  defp method(_method, _params), do: {:error, %{code: -32601, message: "Method not found"}}
 
   defp set_issue_status(run, number, status) do
     project = run.project
@@ -139,7 +191,7 @@ defmodule ConductorWeb.OpenCodeMCP do
   # The run a session works for. The runner learns of a subagent's session from an event it may not have handled
   # yet when the subagent's first call comes: a session it does not know is looked up, through its parents.
   defp run_of(session, hops \\ 3)
-  defp run_of(nil, _hops), do: nil
+  defp run_of(session, _hops) when not is_binary(session), do: nil
 
   defp run_of(session, hops) do
     Runner.run_of_session(session) ||
