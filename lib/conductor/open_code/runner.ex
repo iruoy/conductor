@@ -80,8 +80,8 @@ defmodule Conductor.OpenCode.Runner do
   @doc """
   The models opencode can use, as `%{"chat" => models, "decision" => models}`, each model
   `%{"providerID", "id", "name", "variants" => [variant id]}`, by provider and name. Variants are a chat model's
-  reasoning settings (`low`, `high`, ...), chosen per role in the settings; decision models (for size suggestions)
-  have none, and opencode lists them only when asked for them by type.
+  reasoning settings (`low`, `high`, ...), chosen per role in the settings. `defaultVariant` names the provider's
+  default when available. Decision models have no variants and are only listed when requested by type.
   """
   def models_by_type, do: catalog(["chat", "decision"])
 
@@ -129,7 +129,8 @@ defmodule Conductor.OpenCode.Runner do
         "providerID" => model["providerID"],
         "id" => model["id"],
         "name" => model["name"] || model["id"],
-        "variants" => Enum.map(model["variants"] || [], & &1["id"])
+        "variants" => Enum.map(model["variants"] || [], & &1["id"]),
+        "defaultVariant" => get_in(model, ["experimental", "defaultVariant"])
       }
     end)
     |> Enum.sort_by(&{&1["providerID"], &1["name"]})

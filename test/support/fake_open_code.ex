@@ -41,6 +41,7 @@ defmodule Conductor.FakeOpenCode do
           integrations: default_integrations(),
           # OAuth sign-ins under way: attempt id => %{integration, status}.
           attempts: %{},
+          sign_in_notice: nil,
           # How long a sign-in lasts, in milliseconds (opencode gives ten minutes).
           sign_in_ttl: Keyword.get(opts, :sign_in_ttl, 600_000)
         }
@@ -148,6 +149,7 @@ defmodule Conductor.FakeOpenCode do
         "providerID" => "faux",
         "name" => "Faux 1",
         "type" => "chat",
+        "experimental" => %{"defaultVariant" => "low"},
         "variants" => [%{"id" => "low"}, %{"id" => "high"}]
       },
       %{
@@ -527,6 +529,7 @@ defmodule Conductor.FakeOpenCode do
       "attemptID" => attempt,
       "url" => "https://auth.example.test/device",
       "instructions" => "Enter code WXYZ-1234",
+      "notice" => get(& &1.sign_in_notice),
       "mode" => "auto",
       "paste" => true,
       "time" => %{"created" => now, "expires" => now + get(& &1.sign_in_ttl)}

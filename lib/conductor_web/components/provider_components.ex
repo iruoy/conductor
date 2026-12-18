@@ -212,6 +212,15 @@ defmodule ConductorWeb.ProviderComponents do
     ~H"""
     <div id="oauth-attempt" class="space-y-2 border-t border-base-300 p-4">
       <p class="font-medium">Signing in to {@attempt.name}</p>
+      <div
+        :if={@attempt.data["notice"] not in [nil, ""]}
+        id="oauth-notice"
+        role="note"
+        class="alert alert-soft alert-info items-start gap-2 px-3 py-2 text-sm"
+      >
+        <.icon name="hero-information-circle" class="mt-0.5 size-4 shrink-0" />
+        <span class="whitespace-pre-wrap wrap-anywhere">{@attempt.data["notice"]}</span>
+      </div>
       <%!-- pre-wrap keeps the instructions' line breaks, so no whitespace around the text --%>
       <p
         :if={@attempt.data["instructions"] not in [nil, ""]}

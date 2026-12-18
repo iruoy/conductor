@@ -42,7 +42,8 @@ Agent), and remove them there. A provider's API key in the environment (`ANTHROP
 XDG_CONFIG_HOME=$PWD/data/opencode/xdg OPENCODE_DB=$PWD/data/opencode/opencode.db opencode auth login --standalone
 ```
 
-Pick the head and per-complexity models, and their variants (reasoning effort), on `/config`.
+Pick the head and per-complexity models, and their variants (reasoning effort), on `/config`. Leaving a variant at
+`default` follows the provider's default, shown when the provider reports it.
 Optional [missing-Size classifier suggestions](docs/complexity-classifier.md) are shadow-only and disabled by default.
 
 ### Local environment variables

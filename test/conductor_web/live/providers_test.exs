@@ -113,12 +113,15 @@ defmodule ConductorWeb.ProvidersTest do
   end
 
   test "signs in in the browser: shows the link, waits, and keeps the login", %{conn: conn} do
+    Fake.update(&%{&1 | sign_in_notice: "Check the terms for <free> usage."})
     {:ok, view, _} = live(conn, ~p"/config")
     connect_form(view, %{"integration" => "openai"})
     view |> form("#connect-form", connect: %{method: "1"}) |> render_submit()
 
     assert has_element?(view, "#oauth-link[href='https://auth.example.test/device']")
     assert has_element?(view, "#oauth-attempt", "Enter code WXYZ-1234")
+    assert has_element?(view, "#oauth-notice", "Check the terms for <free> usage.")
+    refute has_element?(view, "#oauth-notice free")
     assert has_element?(view, "#oauth-waiting")
 
     # Still pending: nothing changes.
@@ -138,6 +141,7 @@ defmodule ConductorWeb.ProvidersTest do
     {:ok, view, _} = live(conn, ~p"/config")
     connect_form(view, %{"integration" => "openai"})
     view |> form("#connect-form", connect: %{method: "1"}) |> render_submit()
+    refute has_element?(view, "#oauth-notice")
 
     view |> form("#oauth-code-form", sign_in: %{code: "nope"}) |> render_submit()
     assert has_element?(view, "#flash-error", "That code is not valid")

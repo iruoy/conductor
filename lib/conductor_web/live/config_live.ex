@@ -60,7 +60,7 @@ defmodule ConductorWeb.ConfigLive do
               <.icon name="hero-exclamation-triangle" class="size-4 shrink-0" />
               <span>Could not list models from opencode (<span class="font-mono">{@models_error}</span>); showing the saved choices only.</span>
             </div>
-            <div class="grid gap-x-3 gap-y-2 sm:grid-cols-2 xl:grid-cols-4">
+            <div class="grid gap-x-3 gap-y-2 md:grid-cols-2">
               <div :for={{role, model_form} <- @model_forms} class="flex items-end gap-2">
                 <div class="min-w-0 grow">
                   <.input
@@ -73,17 +73,17 @@ defmodule ConductorWeb.ConfigLive do
                   />
                 </div>
                 <div
-                  :if={variants(@models, @model_choices[role]) != []}
+                  :if={variants = variant_options(@models, @model_choices[role])}
                   id={"variant-field-#{role}"}
-                  class="w-24 shrink-0"
+                  class="w-36 shrink-0"
                 >
                   <.input
                     type="select"
                     id={"variant-#{role}"}
                     field={model_form[:variant]}
                     label="Variant"
-                    options={variants(@models, @model_choices[role])}
-                    prompt="default"
+                    options={variants.options}
+                    prompt={variants.prompt}
                   />
                 </div>
               </div>
@@ -818,13 +818,25 @@ defmodule ConductorWeb.ConfigLive do
   end
 
   # The variants a choice can take: the listed model's own, plus a saved one that is no longer listed.
-  defp variants(_models, nil), do: []
+  defp variant_options(_models, nil), do: nil
 
-  defp variants(models, choice) do
+  defp variant_options(models, choice) do
     listed =
-      Enum.find(models, &(&1["providerID"] == choice["providerID"] and &1["id"] == choice["id"]))
+      Enum.find(
+        models,
+        %{},
+        &(&1["providerID"] == choice["providerID"] and &1["id"] == choice["id"])
+      )
 
-    Enum.uniq(((listed || %{})["variants"] || []) ++ List.wrap(choice["variant"])) -- [""]
+    variants = listed["variants"] || []
+    options = Enum.uniq(variants ++ List.wrap(choice["variant"])) -- [""]
+
+    if options != [] do
+      # Keep the empty value so a saved default follows future changes at the provider.
+      default = listed["defaultVariant"]
+      prompt = if default in variants, do: "default (#{default})", else: "default"
+      %{options: options, prompt: prompt}
+    end
   end
 
   defp load_lists(socket),

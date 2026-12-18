@@ -131,6 +131,7 @@ defmodule ConductorWeb.ConfigLiveTest do
     {:ok, view, _} = live(conn, ~p"/config")
     assert has_element?(view, "#model-head option[value='saved/unlisted'][selected]")
     assert has_element?(view, "#variant-head option[value='medium'][selected]")
+    assert has_element?(view, "#variant-head option[value='']", "default")
 
     # Choosing a model offers its own variants, starting at the model default.
     view
@@ -145,7 +146,8 @@ defmodule ConductorWeb.ConfigLiveTest do
     refute has_element?(view, "#variant-head option[value='high'][selected]")
     assert has_element?(view, "#variant-low option[value='low']")
     refute has_element?(view, "#variant-head option[value='medium']")
-    assert has_element?(view, "#variant-head option[value='']")
+    assert has_element?(view, "#variant-head option[value='']", "default (low)")
+    refute has_element?(view, "#variant-head option[value='low'][selected]")
 
     # A model without variants has nothing to choose, and a role without a model neither.
     view
