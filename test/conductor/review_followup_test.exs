@@ -23,6 +23,80 @@ defmodule Conductor.ReviewFollowupTest do
     Runs.get_run!(id)
   end
 
+  # GitHub can report its own project bot as the actor with wasAutomated set to false.
+  @reversal %{
+    "project" => %{"id" => "project-1"},
+    "actor" => %{"login" => "github-project-automation"},
+    "wasAutomated" => false,
+    "previousStatus" => "Review",
+    "status" => "In Progress"
+  }
+
+  test "the next poll repairs a project workflow undoing the hand-off after the PR opens", %{
+    project: project
+  } do
+    run = completed_run(project, 77)
+    assert_received {:github_status, "item-77", "option:In Progress"}
+    assert_received {:github_status, "item-77", "option:Review"}
+
+    other_project = %{@reversal | "project" => %{"id" => "other"}, "status" => "Done"}
+    stub_github(status: "In Progress", status_changes: [@reversal, other_project])
+    assert :ok = Poller.poll()
+    assert_received {:github_status, "item-77", "option:Review"}
+    assert Runs.get_run!(run.id).status == :completed
+
+    stub_github(status: "Review", status_changes: [@reversal])
+    assert :ok = Poller.poll()
+    refute_received {:github_status, _, _}
+  end
+
+  test "review sync leaves manual moves, unrelated statuses and closed PRs alone", %{
+    project: project
+  } do
+    run =
+      run_fixture(project, "shop-78", %{
+        status: :completed,
+        pr_url: "https://github.com/acme/shop/pull/78"
+      })
+
+    manual = %{@reversal | "actor" => %{"login" => "reviewer"}}
+    other_project = %{@reversal | "project" => %{"id" => "other"}}
+
+    for opts <- [
+          [status_changes: [@reversal, manual]],
+          [status_changes: [other_project]],
+          [status_changes: [%{@reversal | "previousStatus" => "Ready for AI"}]],
+          [status_changes: [@reversal], status: "Done"],
+          [status_changes: [@reversal], pr_state: "closed"],
+          [status_changes: []]
+        ] do
+      stub_github(Keyword.put_new(opts, :status, "In Progress"))
+      assert {:ok, %{status: :completed}} = Coordinator.sync_review(run.id)
+      refute_received {:github_status, _, _}
+    end
+  end
+
+  test "a board read failure leaves the review available for the next poll", %{project: project} do
+    run =
+      run_fixture(project, "shop-79", %{
+        status: :completed,
+        pr_url: "https://github.com/acme/shop/pull/79"
+      })
+
+    Req.Test.stub(Conductor.GitHub, fn
+      %{method: "GET"} = conn -> Req.Test.json(conn, %{"state" => "open", "merged" => false})
+      conn -> Req.Test.json(conn, %{"errors" => [%{"message" => "Unavailable"}]})
+    end)
+
+    assert {:error, "GitHub: Unavailable"} = Coordinator.sync_review(run.id)
+    assert Runs.get_run!(run.id).status == :completed
+
+    workflow = %{@reversal | "actor" => nil, "wasAutomated" => true}
+    stub_github(status: "In Progress", status_changes: [workflow])
+    assert :ok = Poller.poll()
+    assert_received {:github_status, "item-79", "option:Review"}
+  end
+
   test "feedback reuses the run, workspace, branch, conversation and PR", %{project: project} do
     run = completed_run(project, 71)
     assert_receive {:github_pr_created, "71"}

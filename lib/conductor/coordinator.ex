@@ -10,6 +10,7 @@ defmodule Conductor.Coordinator do
   use GenServer
   require Logger
   alias Conductor.{Config, GitHub, Prompt, Runs, Workspace}
+  alias Conductor.GitHub.AutoMerge
   alias Conductor.OpenCode.Runner
   alias Conductor.Runs.Run
 
@@ -65,7 +66,7 @@ defmodule Conductor.Coordinator do
   def message(run_id, text),
     do: call({:message, run_id, text}, 60_000)
 
-  @doc "Checks a review PR and marks its run done only when GitHub confirms a merge."
+  @doc "Syncs the board, merges clean Codex reviews and marks runs done only on GitHub confirmation."
   def sync_review(run_id), do: call({:sync_review, run_id}, 60_000)
 
   # The pages are served while the Coordinator starts (after opencode) or restarts with it.
@@ -363,16 +364,37 @@ defmodule Conductor.Coordinator do
   defp send_message(run_id, text), do: Runner.message(run_id, text)
 
   defp refresh_review(%Run{status: :completed} = run) do
-    with {:ok, pr} <- GitHub.pull_request(run.project.repo, run.pr_url) do
-      if pr["merged"] do
+    case GitHub.pull_request(run.project.repo, run.pr_url) do
+      {:ok, %{"merged" => true}} ->
         mark_merged(run)
-      else
+
+      {:ok, %{"state" => "open", "number" => number}} ->
+        with {:ok, review} <- GitHub.review(run.project, GitHub.number(run.issue_key), number) do
+          sync_open_pr(run, number, review)
+        end
+
+      {:ok, _closed} ->
         {:ok, run}
-      end
+
+      error ->
+        error
     end
   end
 
   defp refresh_review(run), do: {:ok, run}
+
+  defp sync_open_pr(run, number, pr) do
+    repo = run.project.repo
+    base = Workspace.base_branch(repo, run.workspace_path)
+
+    if run.project.enabled and AutoMerge.ready?(pr, run.branch, base) do
+      with :ok <- GitHub.merge_pull_request(repo, number, pr["headRefOid"]) do
+        mark_merged(run)
+      end
+    else
+      {:ok, run}
+    end
+  end
 
   defp mark_merged(run) do
     # A board permission/configuration failure must not leave a merged PR messageable.

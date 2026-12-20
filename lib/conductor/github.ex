@@ -15,7 +15,7 @@ defmodule Conductor.GitHub do
   fragment itemFields on ProjectV2Item {
     id
     project { id }
-    status: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+    status: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt } }
     size: fieldValueByName(name: "Size") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
     priority: fieldValueByName(name: "Priority") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
   }
@@ -37,13 +37,17 @@ defmodule Conductor.GitHub do
   }
   """
 
+  @status_field """
+  status: field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } }
+  """
+
   @meta_query """
   query Meta($owner: String!, $number: Int!) {
     repositoryOwner(login: $owner) {
       ... on ProjectV2Owner {
         projectV2(number: $number) {
           id
-          status: field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } }
+          #{@status_field}
           priority: field(name: "Priority") { ... on ProjectV2SingleSelectField { options { name } } }
         }
       }
@@ -88,6 +92,50 @@ defmodule Conductor.GitHub do
   query Item($owner: String!, $name: String!, $number: Int!) {
     repository(owner: $owner, name: $name) {
       issue(number: $number) { projectItems(first: 50) { nodes { ...itemFields } } }
+    }
+  }
+  #{@item_fields}
+  """
+
+  @review_query """
+  query Review($owner: String!, $name: String!, $number: Int!, $projectOwner: String!, $projectNumber: Int!, $pr: Int!) {
+    repositoryOwner(login: $projectOwner) {
+      ... on ProjectV2Owner { projectV2(number: $projectNumber) { id #{@status_field} } }
+    }
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $pr) {
+        state
+        isDraft
+        isCrossRepository
+        headRefName
+        headRefOid
+        baseRefName
+        mergeStateStatus
+        reviewDecision
+        reviewRequests(first: 1) { totalCount }
+        latestOpinionatedReviews(first: 100) { nodes { state } pageInfo { hasNextPage } }
+        reviewThreads(first: 100) { nodes { isResolved } pageInfo { hasNextPage } }
+        commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+        comments(last: 100) {
+          nodes { author { __typename login } editor { __typename login } body }
+        }
+      }
+      issue(number: $number) {
+        state
+        projectItems(first: 50) { nodes { ...itemFields } }
+        timelineItems(last: 10, itemTypes: [PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]) {
+          nodes {
+            ... on ProjectV2ItemStatusChangedEvent {
+              project { id }
+              createdAt
+              actor { login }
+              wasAutomated
+              previousStatus
+              status
+            }
+          }
+        }
+      }
     }
   }
   #{@item_fields}
@@ -220,24 +268,115 @@ defmodule Conductor.GitHub do
   def transition(project, number, status, opts \\ []) do
     # The status is checked first, also for an issue that turns out not to be in the project.
     with {:ok, meta} <- meta(project),
-         %{} = option <-
-           Enum.find(meta.statuses, &same?(&1["name"], status)) ||
-             {:error, "#{project_name(project)} has no status #{status}"},
+         %{} = option <- status_option(project, meta, status),
          {:ok, data} <- graphql(@item_query, repo_variables(project.repo, number)),
          %{} = issue <- get_in(data, ["repository", "issue"]) || not_found(project, number),
          %{} = item <- project_item(meta, issue) || missing(number, opts) do
-      if same?(get_in(item, ["status", "name"]), status) do
-        {:ok, :unchanged}
-      else
-        variables = %{
-          project: meta.id,
-          item: item["id"],
-          field: meta.status_field,
-          option: option["id"]
-        }
+      set_status(meta, item, option)
+    end
+  end
 
-        with {:ok, _} <- graphql(@set_status_mutation, variables), do: {:ok, :transitioned}
+  @doc """
+  Reads the PR and issue together. Restore a hand-off undone by project automation, but withhold
+  the PR from automatic merging if the issue was closed, removed or moved out of review by hand.
+  """
+  def review(project, number, pr_number) do
+    variables =
+      Map.merge(repo_variables(project.repo, number), %{
+        projectOwner: project.project_owner,
+        projectNumber: project.project_number,
+        pr: pr_number
+      })
+
+    with {:ok, data} <- graphql(@review_query, variables),
+         {:ok, meta} <- meta(project, data),
+         %{} = issue <- get_in(data, ["repository", "issue"]) || not_found(project, number) do
+      item = project_item(meta, issue)
+      status = get_in(item, ["status", "name"])
+      pr = get_in(data, ["repository", "pullRequest"])
+
+      cond do
+        not open?(issue) ->
+          {:ok, nil}
+
+        same?(status, project.handoff_status) ->
+          {:ok, pr}
+
+        same?(status, project.active_status) and review_reverted?(project, item, issue) ->
+          with %{} = option <- status_option(project, meta, project.handoff_status),
+               {:ok, _} <- set_status(meta, item, option) do
+            {:ok, pr}
+          end
+
+        true ->
+          {:ok, nil}
       end
+    end
+  end
+
+  defp review_reverted?(project, item, issue) do
+    changes =
+      issue["timelineItems"]
+      |> nodes()
+      |> Enum.filter(&(get_in(&1, ["project", "id"]) == item["project"]["id"]))
+      |> Enum.reverse()
+
+    case changes do
+      [latest, previous | _] ->
+        # GitHub can list the hand-off after the workflow that undid it.
+        automated_reversal?(project, latest) or
+          (same?(latest["previousStatus"], project.active_status) and
+             same?(latest["status"], project.handoff_status) and
+             automated_reversal?(project, previous) and
+             matches_board_write?(item["status"]["updatedAt"], previous["createdAt"]))
+
+      [latest] ->
+        automated_reversal?(project, latest)
+
+      [] ->
+        false
+    end
+  end
+
+  # GitHub can publish the timeline event a few seconds after the field write.
+  # Never attribute a newer write to an older event. It could be a manual hold.
+  defp matches_board_write?(updated_at, created_at)
+       when is_binary(updated_at) and is_binary(created_at) do
+    with {:ok, written, _} <- DateTime.from_iso8601(updated_at),
+         {:ok, recorded, _} <- DateTime.from_iso8601(created_at) do
+      DateTime.diff(recorded, written, :microsecond) in 0..5_000_000
+    else
+      _ -> false
+    end
+  end
+
+  defp matches_board_write?(_, _), do: false
+
+  defp automated_reversal?(project, change) do
+    # The project bot can report wasAutomated: false.
+    (change["wasAutomated"] == true or
+       get_in(change, ["actor", "login"]) == "github-project-automation") and
+      same?(change["previousStatus"], project.handoff_status) and
+      same?(change["status"], project.active_status)
+  end
+
+  defp status_option(project, meta, status) do
+    Enum.find(meta.statuses, &same?(&1["name"], status)) ||
+      {:error, "#{project_name(project)} has no status #{status}"}
+  end
+
+  defp set_status(meta, item, option) do
+    if same?(get_in(item, ["status", "name"]), option["name"]) do
+      {:ok, :unchanged}
+    else
+      variables = %{
+        project: meta.id,
+        item: item["id"],
+        field: meta.status_field,
+        option: option["id"]
+      }
+
+      with {:ok, _} <- graphql(@set_status_mutation, variables), do: {:ok, :transitioned}
     end
   end
 
@@ -248,8 +387,11 @@ defmodule Conductor.GitHub do
   end
 
   defp meta(project) do
-    with {:ok, data} <- graphql(@meta_query, project_variables(project)),
-         {:ok, github_project} <- project_data(project, data) do
+    with {:ok, data} <- graphql(@meta_query, project_variables(project)), do: meta(project, data)
+  end
+
+  defp meta(project, data) do
+    with {:ok, github_project} <- project_data(project, data) do
       case github_project["status"] do
         %{"id" => field, "options" => statuses} ->
           priorities =
@@ -442,7 +584,7 @@ defmodule Conductor.GitHub do
         with {:ok, %{"state" => state, "merged" => merged} = pr} <-
                request(url: "#{repo_path(repo)}/pulls/#{number}"),
              true <- state in ["open", "closed"] and is_boolean(merged) do
-          {:ok, pr}
+          {:ok, Map.put(pr, "number", String.to_integer(number))}
         else
           {:error, _} = error -> error
           _ -> {:error, "GitHub returned an invalid pull request state"}
@@ -454,6 +596,20 @@ defmodule Conductor.GitHub do
   end
 
   def pull_request(_repo, _url), do: {:error, "No pull request recorded"}
+
+  @doc "Merges only the reviewed commit. If the branch moved, GitHub rejects the request."
+  def merge_pull_request(repo, number, sha) do
+    case request(
+           method: :put,
+           url: "#{repo_path(repo)}/pulls/#{number}/merge",
+           json: %{sha: sha, merge_method: "merge"},
+           retry: false
+         ) do
+      {:ok, %{"merged" => true}} -> :ok
+      {:ok, _} -> {:error, "GitHub did not confirm the merge of PR ##{number}"}
+      error -> error
+    end
+  end
 
   ## HTTP
 

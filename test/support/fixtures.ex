@@ -132,6 +132,7 @@ defmodule Conductor.Fixtures do
   `title`, optionally `priority`), every issue is in `status`, the account's only repository is `acme/shop` and its
   only project `acme/1`, every
   branch exists unless `branch_exists: false`, and every PR is created anew. Status changes are sent to the test as `{:github_status, item, option}`.
+  The review query returns `status_changes` for the issue and `review` for its pull request.
   """
   def stub_github(opts \\ []) do
     test = self()
@@ -160,6 +161,25 @@ defmodule Conductor.Fixtures do
 
                 page = %{"pageInfo" => %{"hasNextPage" => false}, "nodes" => nodes}
                 %{"repositoryOwner" => %{"projectV2" => %{"items" => page}}}
+
+              query =~ "query Review" ->
+                history = %{"nodes" => Keyword.get(opts, :status_changes, [])}
+
+                issue =
+                  issue.()
+                  |> put_in(
+                    ["projectItems", "nodes", Access.at(0), "status", "updatedAt"],
+                    opts[:status_updated_at]
+                  )
+                  |> Map.put("timelineItems", history)
+
+                %{
+                  "repositoryOwner" => %{"projectV2" => github_project()},
+                  "repository" => %{
+                    "issue" => issue,
+                    "pullRequest" => opts[:review]
+                  }
+                }
 
               query =~ "query Issue" or query =~ "query Item" ->
                 %{"repository" => %{"issue" => issue.()}}
@@ -212,6 +232,12 @@ defmodule Conductor.Fixtures do
             "merged" => Keyword.get(opts, :pr_merged, false),
             "html_url" => "https://github.com/acme/shop/pull/#{number}"
           })
+
+        {"PUT", ["repos", "acme", "shop", "pulls", number, "merge"]} ->
+          {:ok, body, conn} = Plug.Conn.read_body(conn)
+          send(test, {:github_merge, number, JSON.decode!(body)})
+          {status, response} = Keyword.get(opts, :merge_result, {200, %{"merged" => true}})
+          conn |> Plug.Conn.put_status(status) |> Req.Test.json(response)
 
         {"GET", ["repos", "acme", "shop", "pulls"]} ->
           Req.Test.json(conn, [])

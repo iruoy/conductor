@@ -65,7 +65,7 @@ Environment:
 
 | Variable | Used for |
 |---|---|
-| `GITHUB_TOKEN` | Reading the project and its issues, moving issues between statuses, checking the pushed branch and opening the PR (Phoenix), and the agent's `set_issue_status` tool. Needs read/write on projects, issues and pull requests (a classic token: `repo` and `project`) |
+| `GITHUB_TOKEN` | Reading the project and its issues, moving issues between statuses, checking the pushed branch, opening and merging PRs, and the agent's `set_issue_status` tool. Needs read/write on projects, issues, pull requests and repository contents (classic token scopes `repo` and `project`) |
 | `DATABASE_URL` | PostgreSQL connection URL in production |
 | `CONDUCTOR_WORKSPACES` | Workspace root, default `~/conductor-workspaces` |
 | `CONDUCTOR_DATA` | Data directory, default `data`; opencode's config, database and sessions go to `<data>/opencode` |
@@ -98,13 +98,32 @@ Git pushes use the machine's own git credentials (SSH agent or credential helper
    issue to the hand-off status. The run displays **In review** (`completed` internally), with its prompt still available.
 5. Review feedback resumes the same run, conversation, workspace, branch and PR, displaying **In progress**.
    It needs a free concurrency slot and the original workspace. Closed or merged PRs cannot be resumed.
-6. Each poll checks review PRs; a confirmed merge marks the run **Done** (`merged`) and removes the prompt.
-   GitHub board statuses alone never prove a merge.
+6. Each poll checks review PRs. If a GitHub Project workflow moved an open issue from the hand-off status back
+   to active after the PR opened, the poll restores the hand-off status. Manual moves are left alone.
+   For enabled projects, Conductor [automatically merges clean Codex reviews](#automatic-merges).
+   A confirmed merge marks the run **Done** (`merged`) and removes the prompt.
 7. A failed run that got to work can **Continue** in the same conversation and workspace: empty, the agent picks up
    where it stopped (opencode's resume, as after a provider error); with a message, the agent reads it first, which an
    agent that ended with `FAILED` needs. **Retry** instead starts a fresh attempt as `shop-12-2` in a new
    conversation. Only failed or merged workspaces are pruned after `prune_days`, so review workspaces remain
    available; a pruned workspace cannot continue.
+
+### Automatic merges
+
+On each poll, Conductor checks the run's recorded PR against the expected repository, branch and base.
+The issue must be open and in the hand-off status. To hold a PR for manual review, mark it as a draft
+or move the issue out of the hand-off status.
+
+The Codex connector bot's structured review summary must report a completed code review with no findings
+for the current commit. If a security review runs, it must also pass on that commit. A thumbs-up alone
+cannot trigger a merge. After pushing changes, request a new Codex review if the repository doesn't
+trigger one automatically.
+
+GitHub must report a clean merge state with no pending review requests, requested changes, unresolved
+threads or unsuccessful checks. Conductor requests a merge commit and supplies the reviewed SHA so
+GitHub can reject the merge if the branch changes. A rejected merge leaves the run in review.
+
+## Project and session data
 
 The project's fields must be single-select fields named `Status`, `Size` and `Priority`, as in GitHub's templates.
 
