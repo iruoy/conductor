@@ -7,7 +7,8 @@ defmodule ConductorWeb.RunLive do
   def mount(%{"id" => id}, _session, socket) do
     run = Runs.get_run!(id)
     if connected?(socket), do: Runs.subscribe(id)
-    conversations = Runs.conversations(id)
+    # Conductor's own notes belong with the run details, outside the agent tabs.
+    conversations = List.keydelete(Runs.conversations(id), "conductor", 0)
 
     {:ok,
      socket
@@ -25,6 +26,7 @@ defmodule ConductorWeb.RunLive do
        compaction_failures: Runs.compaction_failures(id)
      )
      |> assign_questions()
+     |> stream(:notes, [])
      |> select(default_conversation(conversations))}
   end
 
@@ -32,44 +34,48 @@ defmodule ConductorWeb.RunLive do
   def render(assigns) do
     ~H"""
     <Layouts.app flash={@flash} current_page={:runs} waiting_count={@waiting_count}>
-      <%!-- From `lg` up the page fills the window below the app header (2.5rem and its border): only the
-      transcript scrolls, and the header strip, tabs, details and prompt stay in view. On a narrower window the
-      details come under the transcript and the page scrolls as a whole. --%>
-      <div
-        id="run"
-        class="flex min-h-[calc(100dvh-2.5rem-1px)] flex-col lg:h-[calc(100dvh-2.5rem-1px)]"
-      >
-        <.run_header run={@run} retryable?={@retryable?} />
-        <.error_banner :if={@run.status == :failed && @run.error} error={@run.error} />
-
-        <div
-          :if={@conversations != []}
-          role="tablist"
-          aria-label="Conversations"
-          class="tabs tabs-border shrink-0 flex-nowrap overflow-x-auto border-b border-base-300 bg-base-100 px-3"
-          id="conversations"
-        >
-          <button
-            :for={{conversation, label, state} <- tabs(@run, @conversations, @ends)}
-            role="tab"
-            id={"tab-#{conversation}"}
-            data-state={state}
-            aria-selected={to_string(@selected == conversation)}
-            title={tab_title(state, @conversations, conversation, @models)}
-            phx-click="select"
-            phx-value-conversation={conversation}
-            class={[
-              "tab h-[30px] gap-1.5 px-2.5 text-xs text-fg-secondary",
-              "before:!left-0 before:!h-0.5 before:!w-full before:!rounded-none",
-              @selected == conversation &&
-                "tab-active !text-base-content [--tab-border-color:var(--link)]"
-            ]}
-          >
-            <.pulse_dot pulse={state == "working"} class={["size-1.5", state_dot(state)]} />
-            {label}
-          </button>
+      <div id="run" class="flex h-[calc(100dvh-2.5rem)] flex-col">
+        <div class="shrink-0 border-b border-base-300 bg-base-100">
+          <div class="mx-auto max-w-5xl px-4 sm:px-6">
+            <.run_header run={@run} retryable?={@retryable?} />
+            <div :if={@conversations != []} class="flex items-center">
+              <div
+                id="conversation-scroll"
+                class="min-w-0 flex-1 overflow-x-auto overscroll-x-contain motion-safe:scroll-smooth [scrollbar-width:none]"
+              >
+                <div
+                  role="tablist"
+                  aria-label="Conversations"
+                  class="tabs tabs-border w-max flex-nowrap"
+                  id="conversations"
+                >
+                  <button
+                    :for={{conversation, label, state} <- tabs(@run, @conversations, @ends)}
+                    role="tab"
+                    id={"tab-#{conversation}"}
+                    data-state={state}
+                    aria-selected={to_string(@selected == conversation)}
+                    title={tab_title(state, @conversations, conversation, @models)}
+                    phx-click="select"
+                    phx-value-conversation={conversation}
+                    class={[
+                      "tab h-9 shrink-0 gap-1.5 px-3 text-xs text-fg-secondary transition-colors hover:text-base-content",
+                      "before:!left-0 before:!h-0.5 before:!w-full before:!rounded-none",
+                      @selected == conversation &&
+                        "tab-active !text-base-content [--tab-border-color:var(--link)]"
+                    ]}
+                  >
+                    <.pulse_dot pulse={state == "working"} class={["size-1.5", state_dot(state)]} />
+                    {label}
+                  </button>
+                </div>
+              </div>
+              <.tab_controls />
+            </div>
+          </div>
         </div>
 
+        <.error_banner :if={@run.status == :failed && @run.error} error={@run.error} />
         <div
           :if={@compaction_failures[@selected]}
           id="compaction-failure"
@@ -82,73 +88,69 @@ defmodule ConductorWeb.RunLive do
           </span>
         </div>
 
-        <div class="flex min-h-0 flex-1 flex-col lg:flex-row">
-          <%!-- The scroller centres its content with room for a wide page; here it starts at the left, as wide as
-        the design's transcript column. --%>
-          <.message_scroller
-            id="transcript-scroller"
-            key={@selected}
-            class="min-h-80 min-w-0 flex-[1_1_60dvh] lg:min-h-0 lg:flex-1 [&_[data-scroller-content]]:mx-0 [&_[data-scroller-content]]:max-w-[856px] [&_[data-scroller-viewport]]:px-3 [&_[data-scroller-viewport]]:py-2.5"
-          >
-            <div id="transcript" phx-update="stream" class="space-y-1.5">
-              <div
-                id="transcript-empty"
-                class="hidden py-8 text-center text-sm text-base-content/60 only:block"
-              >
-                Nothing to show yet.
-              </div>
-              <div :for={{dom_id, item} <- @streams.items} id={dom_id}>
-                <.transcript_item item={item} />
-              </div>
-            </div>
-
-            <.failed_line
-              :if={@run.status == :failed and head?(@conversations, @selected)}
-              at={failed_at(@history, @run)}
-            />
-
-            <%!-- What the agent is writing now, for an answer that has not come with its text yet. --%>
+        <.message_scroller
+          id="transcript-scroller"
+          key={@selected}
+          class="min-h-40 min-w-0 flex-1"
+        >
+          <div id="transcript" phx-update="stream" class="space-y-2.5">
             <div
-              :if={@live_reasoning != "" or @live_text != "" or @live_outputs != []}
-              id="live"
-              class="space-y-3"
+              id="transcript-empty"
+              class="hidden py-8 text-center text-sm text-base-content/60 only:block"
             >
-              <.reasoning
-                :if={@live_reasoning != ""}
-                id="live-thinking"
-                text={@live_reasoning}
-                streaming={@live_text == ""}
-              />
-              <.chat_message :if={@live_text != ""} from="agent" text={@live_text} />
-              <.tool
-                :for={{id, output} <- @live_outputs}
-                id={"live-tool-#{id}"}
-                name="shell"
-                output={output}
-                streaming
-              />
+              Nothing to show yet.
             </div>
+            <div :for={{dom_id, item} <- @streams.items} id={dom_id}>
+              <.transcript_item item={item} />
+            </div>
+          </div>
 
-            <%!-- The agent is at work, with nothing to show for it yet; a running tool says so itself. --%>
-            <div
-              :if={@indicator?}
-              id="indicator"
-              class="text-base-content/40"
-            >
-              <span class="loading loading-dots loading-sm" aria-label="The agent is working"></span>
-            </div>
-          </.message_scroller>
-          <.sidebar
-            run={@run}
-            attempts={@attempts}
-            history={@history}
-            head={head?(@conversations, @selected)}
-            model={model(@run, @conversations, @selected, @models)}
+          <.failed_line
+            :if={@run.status == :failed and head?(@conversations, @selected)}
+            at={failed_at(@history, @run)}
           />
-        </div>
 
-        <%!-- The oldest open question is answered here. Without one, what is typed goes to the head agent while it
-        works; it waits in the agent's inbox until the tools that are running are done. --%>
+          <%!-- What the agent is writing now, for an answer that has not come with its text yet. --%>
+          <div
+            :if={@live_reasoning != "" or @live_text != "" or @live_outputs != []}
+            id="live"
+            class="space-y-3"
+          >
+            <.reasoning
+              :if={@live_reasoning != ""}
+              id="live-thinking"
+              text={@live_reasoning}
+              streaming={@live_text == ""}
+            />
+            <.chat_message :if={@live_text != ""} from="agent" text={@live_text} />
+            <.tool
+              :for={{id, output} <- @live_outputs}
+              id={"live-tool-#{id}"}
+              name="shell"
+              output={output}
+              streaming
+            />
+          </div>
+
+          <%!-- The agent is at work, with nothing to show for it yet; a running tool says so itself. --%>
+          <div
+            :if={@indicator?}
+            id="indicator"
+            class="text-base-content/40"
+          >
+            <span class="loading loading-dots loading-sm" aria-label="The agent is working"></span>
+          </div>
+        </.message_scroller>
+        <.run_details
+          run={@run}
+          notes={@streams.notes}
+          attempts={@attempts}
+          history={@history}
+          head={head?(@conversations, @selected)}
+          model={model(@run, @conversations, @selected, @models)}
+        />
+
+        <%!-- Without an open question the prompt sends messages to the head agent. --%>
         <div
           :if={
             @open_questions != [] or @run.status == :completed or @continuable? or
@@ -156,105 +158,161 @@ defmodule ConductorWeb.RunLive do
           }
           id="prompt-bar"
           class={[
-            "shrink-0 border-t border-base-300 px-3 py-2",
+            "shrink-0 border-t border-base-300 py-3",
             if(@open_questions != [],
               do: "bg-row-waiting shadow-[inset_0_2px_0_var(--dot-orange)]",
               else: "bg-base-100"
             )
           ]}
         >
-          <%= case @open_questions do %>
-            <% [q | more] -> %>
-              <%!-- A question of one free-text field is answered as a message; a form shows each of its fields. --%>
-              <%= if question_mode(q) == :form do %>
-                <.form
-                  for={@answer_form}
-                  id={"answer-#{dom_key(q.qid)}"}
-                  phx-submit="answer"
-                  class="flex w-full flex-col gap-2"
-                >
-                  <.question_header q={q} more={more} />
-                  <input type="hidden" name="qid" value={q.qid} />
-                  <div class="flex max-h-[45dvh] flex-col gap-3 overflow-y-auto pe-1">
-                    <.question_field
-                      :for={field <- q.form["fields"] || []}
-                      field={field}
-                      form={@answer_form}
-                      id={"answer-#{dom_key(q.qid)}-#{dom_key(field["key"])}"}
-                    />
-                  </div>
-                  <div class="flex justify-end">
-                    <button
-                      type="submit"
-                      id={"answer-#{dom_key(q.qid)}-submit"}
-                      class="btn btn-primary btn-sm h-7 min-h-0 px-3 text-xs font-medium transition-transform active:scale-[0.98]"
-                    >
-                      Answer
-                    </button>
-                  </div>
-                </.form>
-              <% else %>
+          <div class="mx-auto max-w-5xl px-4 sm:px-6">
+            <%= case @open_questions do %>
+              <% [q | more] -> %>
+                <%!-- A question of one free-text field is answered as a message; a form shows each of its fields. --%>
+                <%= if question_mode(q) == :form do %>
+                  <.form
+                    for={@answer_form}
+                    id={"answer-#{dom_key(q.qid)}"}
+                    phx-submit="answer"
+                    class="flex w-full flex-col gap-2"
+                  >
+                    <.question_header q={q} more={more} />
+                    <input type="hidden" name="qid" value={q.qid} />
+                    <div class="flex max-h-[45dvh] flex-col gap-3 overflow-y-auto pe-1">
+                      <.question_field
+                        :for={field <- q.form["fields"] || []}
+                        field={field}
+                        form={@answer_form}
+                        id={"answer-#{dom_key(q.qid)}-#{dom_key(field["key"])}"}
+                      />
+                    </div>
+                    <div class="flex justify-end">
+                      <button
+                        type="submit"
+                        id={"answer-#{dom_key(q.qid)}-submit"}
+                        class="btn btn-primary btn-sm h-7 min-h-0 px-3 text-xs font-medium transition-transform active:scale-[0.98]"
+                      >
+                        Answer
+                      </button>
+                    </div>
+                  </.form>
+                <% else %>
+                  <.chat_prompt
+                    id={"answer-#{dom_key(q.qid)}"}
+                    phx-submit="answer"
+                    placeholder="Your answer"
+                    submit="Answer"
+                    accent
+                  >
+                    <:header>
+                      <.question_header q={q} more={more} label_for={"answer-#{dom_key(q.qid)}-text"} />
+                    </:header>
+                    <input type="hidden" name="qid" value={q.qid} />
+                  </.chat_prompt>
+                <% end %>
+              <% [] -> %>
+                <%!-- A failed run goes on in the same conversation; Retry starts a new attempt instead. --%>
                 <.chat_prompt
-                  id={"answer-#{dom_key(q.qid)}"}
-                  phx-submit="answer"
-                  placeholder="Your answer"
-                  submit="Answer"
+                  :if={@continuable?}
+                  id="continue"
+                  phx-submit="message"
+                  label="Tell the agent how to go on"
+                  placeholder="What to do differently, or leave empty to pick up where it stopped"
+                  submit="Continue"
+                  hint="Continues this conversation in the same workspace. Retry starts over in a new attempt."
+                  optional
                   accent
+                />
+                <.chat_prompt
+                  :if={@run.status == :completed or not Run.terminal?(@run)}
+                  id="prompt"
+                  phx-submit="message"
+                  label="Message the head agent"
+                  placeholder={prompt_placeholder(@run.status, head?(@conversations, @selected))}
+                  hint={
+                    if @run.status == :completed,
+                      do: "Continues this conversation and updates the same pull request."
+                  }
+                  on_stop={abortable?(@run) && show_modal("confirm-abort")}
+                  disabled={@run.status not in [:running, :completed]}
                 >
-                  <:header>
-                    <.question_header q={q} more={more} label_for={"answer-#{dom_key(q.qid)}-text"} />
+                  <:header :if={@inbox != []}>
+                    <ul id="inbox" class="space-y-1">
+                      <li
+                        :for={%{"id" => id} = item <- @inbox}
+                        id={"inbox-#{id}"}
+                        class="flex items-center gap-2 text-fg-secondary"
+                      >
+                        <.icon name="hero-clock-micro" class="size-4 shrink-0" />
+                        <span class="min-w-0 truncate">
+                          {get_in(item, ["payload", "text"]) || "A message"}
+                        </span>
+                        <span class="shrink-0 text-xs">· waits for the agent</span>
+                      </li>
+                    </ul>
                   </:header>
-                  <input type="hidden" name="qid" value={q.qid} />
                 </.chat_prompt>
-              <% end %>
-            <% [] -> %>
-              <%!-- A failed run goes on in the same conversation; Retry starts a new attempt instead. --%>
-              <.chat_prompt
-                :if={@continuable?}
-                id="continue"
-                phx-submit="message"
-                label="Tell the agent how to go on"
-                placeholder="What to do differently, or leave empty to pick up where it stopped"
-                submit="Continue"
-                hint="Continues this conversation in the same workspace. Retry starts over in a new attempt."
-                optional
-                accent
-              />
-              <.chat_prompt
-                :if={@run.status == :completed or not Run.terminal?(@run)}
-                id="prompt"
-                phx-submit="message"
-                label="Message the head agent"
-                placeholder={prompt_placeholder(@run.status, head?(@conversations, @selected))}
-                hint={
-                  if(@run.status == :completed,
-                    do: "Continues this conversation and updates the same pull request.",
-                    else: "Waits in the agent's inbox until the tools that are running are done."
-                  )
-                }
-                on_stop={abortable?(@run) && show_modal("confirm-abort")}
-                disabled={@run.status not in [:running, :completed]}
-              >
-                <:header :if={@inbox != []}>
-                  <ul id="inbox" class="space-y-1">
-                    <li
-                      :for={%{"id" => id} = item <- @inbox}
-                      id={"inbox-#{id}"}
-                      class="flex items-center gap-2 text-fg-secondary"
-                    >
-                      <.icon name="hero-clock-micro" class="size-4 shrink-0" />
-                      <span class="min-w-0 truncate">
-                        {get_in(item, ["payload", "text"]) || "A message"}
-                      </span>
-                      <span class="shrink-0 text-xs">· waits for the agent</span>
-                    </li>
-                  </ul>
-                </:header>
-              </.chat_prompt>
-          <% end %>
+            <% end %>
+          </div>
         </div>
       </div>
     </Layouts.app>
+    """
+  end
+
+  # LiveView patches the tabs. Only the two scroll buttons belong to the hook.
+  defp tab_controls(assigns) do
+    ~H"""
+    <div
+      id="conversation-controls"
+      hidden
+      phx-hook=".ConversationControls"
+      phx-update="ignore"
+      class="flex border-l border-base-300 pl-1"
+    >
+      <button
+        :for={direction <- ~w(left right)}
+        type="button"
+        id={"scroll-tabs-#{direction}"}
+        aria-label={"Scroll conversations #{direction}"}
+        aria-controls="conversation-scroll"
+        class="btn btn-square btn-ghost btn-sm size-7 text-fg-secondary disabled:opacity-40"
+      >
+        <.icon
+          name={
+            if direction == "left", do: "hero-chevron-left-micro", else: "hero-chevron-right-micro"
+          }
+          class="size-4"
+        />
+      </button>
+    </div>
+    <script :type={Phoenix.LiveView.ColocatedHook} name=".ConversationControls">
+      export default {
+        mounted() {
+          const viewport = document.getElementById("conversation-scroll")
+          const tabs = document.getElementById("conversations")
+          const [left, right] = this.el.querySelectorAll("button")
+          const sync = () => {
+            this.el.hidden = tabs.scrollWidth <= viewport.parentElement.clientWidth
+            left.disabled = viewport.scrollLeft <= 1
+            right.disabled = viewport.scrollLeft + viewport.clientWidth >= viewport.scrollWidth - 1
+          }
+
+          left.onclick = () => viewport.scrollBy({left: -0.8 * viewport.clientWidth})
+          right.onclick = () => viewport.scrollBy({left: 0.8 * viewport.clientWidth})
+          viewport.addEventListener("scroll", sync, {passive: true})
+          this.stopListening = () => viewport.removeEventListener("scroll", sync)
+          this.observer = new ResizeObserver(sync)
+          this.observer.observe(tabs)
+          this.observer.observe(viewport.parentElement)
+        },
+
+        destroyed() {
+          this.stopListening()
+          this.observer.disconnect()
+        }
+      }
+    </script>
     """
   end
 
@@ -269,48 +327,80 @@ defmodule ConductorWeb.RunLive do
     ~H"""
     <section
       id="run-header"
-      class="flex shrink-0 flex-wrap items-center gap-3 border-b border-base-300 bg-base-100 px-3 py-2"
+      class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 pb-2 pt-3"
     >
-      <div class="flex min-w-0 flex-[1_1_480px] flex-col gap-[3px]">
-        <div class="flex min-w-0 items-baseline gap-1.5">
-          <.link
-            navigate={~p"/"}
-            id="run-back"
-            class="text-xs text-fg-secondary transition-colors hover:text-link-hover hover:underline"
-          >
-            Runs
-          </.link>
-          <span class="text-fg-faint" aria-hidden="true">/</span>
-          <h1 id="run-title" class="truncate text-sm font-semibold" title={@snapshot["summary"]}>
-            <span id="run-id" class="font-mono font-medium">{@run.id}</span>
-            <span :if={@snapshot["summary"]} id="run-summary">· {@snapshot["summary"]}</span>
-          </h1>
-        </div>
-        <div class="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
-          <.status_badge id="run-status" status={@run.status} />
-          <span :if={@run.branch} id="run-branch" class="inline-flex items-center gap-1 font-mono">
-            <.icon name="hero-share-micro" class="size-3" />
-            {@run.branch}
-          </span>
-          <span id="run-started">{started(@run)}</span>
-        </div>
+      <div class="flex min-w-0 items-center gap-1.5 text-xs text-fg-secondary">
+        <.link
+          navigate={~p"/"}
+          id="run-back"
+          class="text-xs text-fg-secondary transition-colors hover:text-link-hover hover:underline"
+        >
+          Runs
+        </.link>
+        <.icon name="hero-chevron-right-micro" class="size-3 shrink-0 text-fg-faint" />
+        <span id="run-id" class="truncate font-mono text-[11px]" title={@run.id}>{@run.id}</span>
       </div>
-      <div class="flex gap-1">
+      <h1
+        id="run-title"
+        class="col-span-full row-start-2 text-lg font-semibold leading-snug [overflow-wrap:anywhere] sm:col-span-1"
+      >
+        <span id="run-summary" class="line-clamp-2" title={@snapshot["summary"]}>{@snapshot["summary"] ||
+          @run.issue_key}</span>
+      </h1>
+      <div class="col-span-full row-start-3 mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-fg-secondary sm:col-span-1">
+        <.status_badge id="run-status" status={@run.status} />
+        <span
+          :if={@run.branch}
+          id="run-branch"
+          class="inline-flex min-w-0 items-center gap-1 break-all font-mono"
+        >
+          <.icon name="hero-share-micro" class="size-3.5 shrink-0" />
+          {@run.branch}
+        </span>
+        <a
+          :if={@run.pr_url}
+          id="run-pr-link"
+          href={@run.pr_url}
+          target="_blank"
+          rel="noopener"
+          class="inline-flex items-center gap-1 break-all font-medium text-link transition-colors hover:text-link-hover hover:underline"
+        >
+          PR {pr_label(@run.pr_url)}
+          <.icon name="hero-arrow-top-right-on-square-micro" class="size-3.5 shrink-0" />
+        </a>
+        <span id="run-started" class="inline-flex items-center gap-1 tabular-nums">
+          <.icon name="hero-clock-micro" class="size-3.5" />{started(@run)}
+        </span>
+      </div>
+      <div class="col-start-2 row-start-1 flex items-center gap-1.5 sm:row-span-3">
         <a
           :if={@snapshot["url"]}
           id="open-issue"
           href={@snapshot["url"]}
           target="_blank"
           rel="noopener"
-          class="btn btn-sm h-7 min-h-0 border-line-strong bg-base-100 px-2.5 text-xs font-medium"
+          class="btn btn-ghost btn-sm h-8 gap-1.5 px-2 text-xs font-medium text-fg-secondary hover:text-base-content"
+          title="Open issue"
         >
-          Open issue
+          <span class="hidden sm:inline">Open issue</span>
+          <span class="sm:hidden">Issue</span>
+          <.icon name="hero-arrow-top-right-on-square-micro" class="size-3.5" />
         </a>
+        <button
+          id="show-run-details"
+          type="button"
+          aria-haspopup="dialog"
+          aria-controls="run-details-dialog"
+          phx-click={show_modal("run-details-dialog") |> JS.push("load_notes")}
+          class="btn btn-sm h-8 gap-1.5 border-line-strong bg-base-100 px-2.5 text-xs font-medium transition-colors hover:bg-base-200"
+        >
+          <.icon name="hero-view-columns-micro" class="size-4 text-fg-secondary" /> Details
+        </button>
         <button
           :if={@retryable?}
           id="retry"
           phx-click="retry"
-          class="btn btn-sm btn-primary h-7 min-h-0 px-2.5 text-xs font-medium"
+          class="btn btn-sm btn-primary h-8 px-2.5 text-xs font-medium"
         >
           Retry
         </button>
@@ -318,7 +408,7 @@ defmodule ConductorWeb.RunLive do
           :if={abortable?(@run)}
           id="abort"
           phx-click={show_modal("confirm-abort")}
-          class="btn btn-sm h-7 min-h-0 border-chip-error-line bg-base-100 px-2.5 text-xs font-medium text-chip-error-fg"
+          class="btn btn-sm h-8 border-chip-error-line bg-base-100 px-2.5 text-xs font-medium text-chip-error-fg"
         >
           Abort
         </button>
@@ -357,6 +447,7 @@ defmodule ConductorWeb.RunLive do
 
   attr :run, Run, required: true
   attr :attempts, :list, required: true, doc: "the other runs of the same issue"
+  attr :notes, :any, required: true
 
   attr :history, :list,
     required: true,
@@ -368,91 +459,110 @@ defmodule ConductorWeb.RunLive do
 
   attr :model, :map, required: true, doc: "the model choice of the conversation on show, or nil"
 
-  # What the run belongs to and where its work is, and how it got to where it stands. `#run-details` is a list of
-  # `dt`/`dd` pairs; further blocks follow it in the `aside`, each after a rule.
-  defp sidebar(assigns) do
+  # The browser owns the dialog's open state. The contents still receive live run updates.
+  defp run_details(assigns) do
     ~H"""
-    <aside
-      id="run-sidebar"
-      aria-label="Run details"
-      class="flex shrink-0 flex-col gap-2.5 border-t border-base-300 bg-base-100 px-3 py-2.5 text-xs lg:w-[280px] lg:overflow-y-auto lg:border-l lg:border-t-0"
+    <dialog
+      id="run-details-dialog"
+      aria-labelledby="run-details-title"
+      phx-mounted={JS.ignore_attributes("open")}
+      class="modal modal-end"
     >
-      <dl id="run-details" class="grid grid-cols-[84px_minmax(0,1fr)] gap-x-2 gap-y-1">
-        <dt class="text-fg-secondary">Project</dt>
-        <dd id="run-project">
-          {if @run.project,
-            do: "#{@run.project.project_owner}/#{@run.project.project_number}",
-            else: "—"}
-        </dd>
-
-        <dt class="text-fg-secondary">Repository</dt>
-        <dd id="run-repository" class="break-all font-mono">
-          {(@run.project && @run.project.repo && @run.project.repo.name) || "—"}
-        </dd>
-
-        <dt id="run-model-label" class="text-fg-secondary">
-          {if @head, do: "Head model", else: "Model"}
-        </dt>
-        <dd id="run-model" class="min-w-0">
-          <span :if={@model} id="run-model-id" class="break-all font-mono">{model_id(@model)}</span>
-          <span :if={@model && @model["variant"]} id="run-model-variant" class="text-fg-secondary">
-            · {@model["variant"]}
-          </span>
-          <span :if={!@model} class="text-fg-secondary">
-            <%!-- The head's model is chosen when the run is provisioned; a subagent's shows once it answers. --%>
-            {cond do
-              not @head -> "Not known yet"
-              Run.terminal?(@run) -> "None: the run ended before it started"
-              true -> "Not chosen yet"
-            end}
-          </span>
-        </dd>
-
-        <dt class="text-fg-secondary">Pull request</dt>
-        <dd id="run-pr" class="min-w-0">
-          <a
-            :if={@run.pr_url}
-            id="run-pr-link"
-            href={@run.pr_url}
-            target="_blank"
-            rel="noopener"
-            class="break-all text-link transition-colors hover:text-link-hover hover:underline"
-          >
-            {pr_label(@run.pr_url)}
-          </a>
-          <span :if={!@run.pr_url} class="text-fg-secondary">Not opened yet</span>
-        </dd>
-
-        <dt class="text-fg-secondary">Attempt</dt>
-        <dd id="run-attempts" class="flex min-w-0 flex-col gap-0.5">
-          <span id="run-attempt">{@run.attempt}</span>
-          <span :for={other <- @attempts} id={"attempt-#{other.id}"} class="flex items-center gap-1.5">
-            <.link
-              navigate={~p"/runs/#{other.id}"}
-              class="truncate font-mono text-link transition-colors hover:text-link-hover hover:underline"
+      <div class="modal-box flex h-full max-h-none w-full max-w-[26rem] flex-col overflow-hidden rounded-none border-l border-base-300 p-0 text-[13px]">
+        <header class="flex shrink-0 items-center justify-between gap-3 border-b border-base-300 px-5 py-4">
+          <div class="min-w-0">
+            <h2 id="run-details-title" class="text-base font-semibold">Run details</h2>
+            <p class="mt-1 break-all font-mono text-xs text-fg-secondary">{@run.id}</p>
+          </div>
+          <form method="dialog" id="close-run-details-form">
+            <button
+              id="close-run-details"
+              class="btn btn-ghost btn-sm btn-square"
+              aria-label="Close run details"
             >
-              {other.id}
-            </.link>
-            <span
-              data-status={other.status}
-              class={["shrink-0 text-[11px]", status_text(other.status)]}
-            >
-              {status_label(other.status)}
-            </span>
-          </span>
-        </dd>
+              <.icon name="hero-x-mark-micro" class="size-4" />
+            </button>
+          </form>
+        </header>
+        <div class="min-h-0 flex-1 divide-y divide-base-300 overflow-y-auto overscroll-contain px-5">
+          <dl id="run-details" class="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-3 gap-y-3 py-5">
+            <dt class="text-fg-secondary">Project</dt>
+            <dd id="run-project" class="break-all">
+              {if @run.project,
+                do: "#{@run.project.project_owner}/#{@run.project.project_number}",
+                else: "—"}
+            </dd>
 
-        <dt class="text-fg-secondary">Workspace</dt>
-        <dd id="run-workspace" class="min-w-0">
-          <span :if={@run.workspace_path} class="break-all font-mono">{@run.workspace_path}</span>
-          <span :if={!@run.workspace_path} class="text-fg-secondary">
-            {if Run.terminal?(@run), do: "Removed", else: "Not created yet"}
-          </span>
-        </dd>
-      </dl>
-      <.timeline :if={@history != []} history={@history} />
-      <.classification_audit run={@run} />
-    </aside>
+            <dt class="text-fg-secondary">Repository</dt>
+            <dd id="run-repository" class="break-all font-mono">
+              {(@run.project && @run.project.repo && @run.project.repo.name) || "—"}
+            </dd>
+
+            <dt id="run-model-label" class="text-fg-secondary">
+              {if @head, do: "Head model", else: "Model"}
+            </dt>
+            <dd id="run-model" class="min-w-0">
+              <span :if={@model} id="run-model-id" class="break-all font-mono">{model_id(@model)}</span>
+              <span :if={@model && @model["variant"]} id="run-model-variant" class="text-fg-secondary">
+                · {@model["variant"]}
+              </span>
+              <span :if={!@model} class="text-fg-secondary">
+                <%!-- The head's model is chosen when the run is provisioned; a subagent's shows once it answers. --%>
+                {cond do
+                  not @head -> "Not known yet"
+                  Run.terminal?(@run) -> "None: the run ended before it started"
+                  true -> "Not chosen yet"
+                end}
+              </span>
+            </dd>
+
+            <dt class="text-fg-secondary">Attempt</dt>
+            <dd id="run-attempts" class="flex min-w-0 flex-col gap-0.5">
+              <span id="run-attempt">{@run.attempt}</span>
+              <span
+                :for={other <- @attempts}
+                id={"attempt-#{other.id}"}
+                class="flex items-center gap-1.5"
+              >
+                <.link
+                  navigate={~p"/runs/#{other.id}"}
+                  class="truncate font-mono text-link transition-colors hover:text-link-hover hover:underline"
+                >
+                  {other.id}
+                </.link>
+                <span
+                  data-status={other.status}
+                  class={["shrink-0 text-[11px]", status_text(other.status)]}
+                >
+                  {status_label(other.status)}
+                </span>
+              </span>
+            </dd>
+
+            <dt class={["text-fg-secondary", @run.workspace_path && "col-span-full"]}>Workspace</dt>
+            <dd id="run-workspace" class={["min-w-0", @run.workspace_path && "col-span-full -mt-1"]}>
+              <span
+                :if={@run.workspace_path}
+                class="block select-all rounded-field bg-base-200 px-3 py-2 font-mono text-xs leading-relaxed [overflow-wrap:anywhere]"
+              >{@run.workspace_path}</span>
+              <span :if={!@run.workspace_path} class="text-fg-secondary">
+                {if Run.terminal?(@run), do: "Removed", else: "Not created yet"}
+              </span>
+            </dd>
+          </dl>
+          <.timeline :if={@history != []} history={@history} />
+          <div id="run-notes" phx-update="stream" class="divide-y divide-base-300 empty:hidden">
+            <div :for={{dom_id, note} <- @notes} id={dom_id}>
+              <.transcript_item item={note} />
+            </div>
+          </div>
+          <.classification_audit run={@run} />
+        </div>
+      </div>
+      <form method="dialog" class="modal-backdrop" id="run-details-backdrop">
+        <button aria-label="Dismiss run details" tabindex="-1">Close</button>
+      </form>
+    </dialog>
     """
   end
 
@@ -475,18 +585,31 @@ defmodule ConductorWeb.RunLive do
     assigns = assign(assigns, :rows, rows)
 
     ~H"""
-    <section id="classification-audit" class="border-t border-base-300 pt-2.5">
-      <h2 class="text-fg-secondary">Size audit · shadow mode</h2>
-      <p class="mt-1 text-fg-secondary">Suggestions do not change routing.</p>
-      <div :for={row <- @rows} data-issue-key={row.key} class="mt-2 space-y-1">
-        <h3 class="font-mono">{row.key}</h3>
-        <p>
-          Chosen routing: {row.tier} · {if row.chosen, do: model_id(row.chosen), else: "Not recorded"}
+    <details id="classification-audit" class="group pb-4" phx-mounted={JS.ignore_attributes("open")}>
+      <summary class="flex cursor-pointer list-none items-center gap-2 py-4 font-semibold transition-colors hover:text-link [&::-webkit-details-marker]:hidden">
+        Size audit
+        <span class="badge badge-sm border-base-300 bg-base-200 text-[11px] font-normal text-fg-secondary">Shadow mode</span>
+        <.icon
+          name="hero-chevron-down-micro"
+          class="ml-auto size-4 motion-safe:transition-transform group-open:rotate-180"
+        />
+      </summary>
+      <p class="text-xs text-fg-secondary">Suggestions do not change routing.</p>
+      <div
+        :for={row <- @rows}
+        data-issue-key={row.key}
+        class="mt-3 space-y-1 rounded-field bg-base-200 p-3 text-xs [overflow-wrap:anywhere]"
+      >
+        <p class="flex items-center justify-between gap-2">
+          <span class="font-mono font-semibold">{row.key}</span>
+          <span :if={row.audit} class="text-fg-secondary">{row.audit["status"]} · {row.audit[
+            "complexity"
+          ]}</span>
         </p>
+        <p>Chosen · {row.tier} · {if row.chosen, do: model_id(row.chosen), else: "Not recorded"}</p>
         <%= if row.audit do %>
-          <p>{row.audit["status"]} · {row.audit["complexity"]}</p>
           <p :if={row.audit["status"] == "suggested"}>
-            Suggested routing: {row.audit["complexity"]} · {if row.suggested,
+            Suggested · {row.audit["complexity"]} · {if row.suggested,
               do: model_id(row.suggested),
               else: "Not configured"}
           </p>
@@ -494,14 +617,19 @@ defmodule ConductorWeb.RunLive do
           <p :if={is_number(row.audit["confidence"])} data-confidence class="text-fg-secondary">
             Confidence {round(row.audit["confidence"] * 100)}%
           </p>
-          <p class="break-all text-fg-secondary">
+          <p
+            :if={
+              row.audit["provider"] || row.audit["model"] || row.audit["latency_ms"] not in [nil, 0]
+            }
+            class="text-fg-secondary"
+          >
             {row.audit["provider"] || "—"}/{row.audit["model"] || "—"} · {row.audit["latency_ms"]} ms
           </p>
         <% else %>
           <p class="text-fg-secondary">Not recorded</p>
         <% end %>
       </div>
-    </section>
+    </details>
     """
   end
 
@@ -510,22 +638,19 @@ defmodule ConductorWeb.RunLive do
   # The statuses the run has had, the first first.
   defp timeline(assigns) do
     ~H"""
-    <div class="h-px bg-muted"></div>
-    <section id="run-timeline" aria-labelledby="run-timeline-title" class="flex flex-col gap-[3px]">
-      <h2
-        id="run-timeline-title"
-        class="text-[11px] font-normal uppercase tracking-[0.04em] text-fg-secondary"
-      >
-        Timeline
-      </h2>
-      <ol id="run-timeline-entries" class="flex flex-col gap-[3px]">
+    <section id="run-timeline" aria-labelledby="run-timeline-title" class="py-5">
+      <h2 id="run-timeline-title" class="mb-3 font-semibold">Timeline</h2>
+      <ol id="run-timeline-entries">
         <li
           :for={entry <- @history}
           id={"timeline-#{entry.id}"}
           data-status={entry.status}
-          class="flex items-center gap-2"
+          class="relative flex items-center gap-3 pb-3 last:pb-0 before:absolute before:left-[3px] before:top-2 before:h-full before:w-px before:bg-base-300 last:before:hidden"
         >
-          <span class={["size-1.5 shrink-0 rounded-full", status_dot(entry.status)]}></span>
+          <span class={[
+            "relative size-[7px] shrink-0 rounded-full ring-4 ring-base-100",
+            status_dot(entry.status)
+          ]}></span>
           <span class="min-w-0 flex-1">{status_label(entry.status)}</span>
           <time datetime={DateTime.to_iso8601(entry.at)} class="tabular-nums text-fg-secondary">
             {local_time(entry.at)}
@@ -713,6 +838,13 @@ defmodule ConductorWeb.RunLive do
   end
 
   @impl true
+  # Setup output can be large. Fetch it only when the details are opened.
+  def handle_event("load_notes", _params, socket) do
+    events = Runs.list_events(socket.assigns.run.id, "conductor")
+    {notes, _} = transcript("conductor", "conductor", events)
+    {:noreply, stream(socket, :notes, notes, reset: true)}
+  end
+
   def handle_event("select", %{"conversation" => conversation}, socket) do
     {:noreply, select(socket, conversation)}
   end

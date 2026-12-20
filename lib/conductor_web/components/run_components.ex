@@ -306,13 +306,37 @@ defmodule ConductorWeb.RunComponents do
        when kind in ["compaction", "conductor.note"],
        do: %{id: item_id(state.conversation, entry), kind: kind, message: payload}
 
-  defp other_item(state, entry, "synthetic", %{"text" => text}) when is_binary(text) do
-    if blank?(text),
-      do: nil,
-      else: %{id: item_id(state.conversation, entry), kind: "synthetic", text: text}
+  defp other_item(state, entry, "synthetic", %{"text" => text} = message) when is_binary(text) do
+    synthetic_item(item_id(state.conversation, entry), text, message)
   end
 
   defp other_item(_state, _entry, _kind, _payload), do: nil
+
+  # OpenCode wraps the Markdown it sends back to the parent agent. Only unwrap
+  # synthetic messages, so examples in chat and command output stay literal.
+  @background_result ~r/\A<background-result(?:\s+[\w:-]+="[^"]*")*\s*>(.*)<\/background-result>\z/s
+  defp synthetic_item(id, text, message) do
+    text =
+      String.replace(
+        text,
+        ~r/\A\s*<background-result-count>\s*\d+\s*<\/background-result-count>\s*/,
+        ""
+      )
+
+    case Regex.run(@background_result, String.trim(text), capture: :all_but_first) do
+      [body] ->
+        %{
+          id: id,
+          kind: "background-result",
+          title: message["description"] || "Background result",
+          state: get_in(message, ["metadata", "state"]),
+          text: body
+        }
+
+      nil ->
+        unless blank?(text), do: %{id: id, kind: "synthetic", text: text}
+    end
+  end
 
   @doc "The ids of the tool calls of an answer."
   def call_ids(%{"content" => content}) when is_list(content),
@@ -355,13 +379,13 @@ defmodule ConductorWeb.RunComponents do
         role="region"
         aria-label="Messages"
         tabindex="0"
-        class="h-full overflow-y-auto overscroll-contain pr-2 outline-none"
+        class="h-full overflow-y-auto overscroll-contain outline-none"
       >
         <div
           data-scroller-content
           role="log"
           aria-relevant="additions"
-          class="mx-auto max-w-4xl space-y-4 pb-2"
+          class="mx-auto max-w-5xl space-y-4 px-4 py-4 sm:px-6"
         >
           {render_slot(@inner_block)}
         </div>
@@ -495,7 +519,7 @@ defmodule ConductorWeb.RunComponents do
       </div>
       <div class="min-w-0 flex-1 pt-px">
         <div data-label class="mb-px text-[11px] text-fg-secondary">{@who.label}</div>
-        <div class="prose prose-sm max-w-none text-[13px] leading-[1.45] text-base-content">
+        <div class="prose prose-sm max-w-none text-sm leading-normal text-base-content [overflow-wrap:anywhere]">
           {markdown(@text)}
         </div>
       </div>
@@ -616,7 +640,7 @@ defmodule ConductorWeb.RunComponents do
 
   attr :background, :boolean,
     default: false,
-    doc: "whether the command continued in the background"
+    doc: "whether the command or subagent continued in the background"
 
   attr :body, :boolean, default: true, doc: "whether the inner block has something to show"
   slot :inner_block, doc: "what the tool shows besides its output, as the list of a todo update"
@@ -807,6 +831,12 @@ defmodule ConductorWeb.RunComponents do
     error = get_in(state, ["error", "message"])
     shell = if name == "shell" and status == "completed", do: shell_result(state)
 
+    # A background launch returns instructions for the parent agent. The
+    # subagent's actual result comes in a separate synthetic message.
+    launched? =
+      name == "subagent" and status == "completed" and
+        get_in(state, ["metadata", "status"]) == "running"
+
     output =
       if status in ["streaming", "running", "pending"] do
         assigns.output |> Conductor.Text.printable() |> tail_text(@output_max)
@@ -827,7 +857,7 @@ defmodule ConductorWeb.RunComponents do
         done: status == "completed",
         error: status == "error" or shell_failed?(shell),
         exit_code: if(is_integer(shell), do: shell),
-        background: shell == :background,
+        background: shell == :background or launched?,
         duration: tool_duration(part["time"]),
         todos: if(name == "todowrite", do: List.wrap(args["todos"]))
       )
@@ -868,7 +898,7 @@ defmodule ConductorWeb.RunComponents do
           {@args["prompt"]}
         </div>
         <div
-          :if={@done and @output != ""}
+          :if={@done and !@background and @output != ""}
           class="prose prose-sm max-w-none border-t border-muted pt-1 text-xs"
         >
           {markdown(@output)}
@@ -1046,8 +1076,13 @@ defmodule ConductorWeb.RunComponents do
           })
         },
 
-        // A patch takes the height off again.
+        // Opening Details blurs the field, so LiveView may patch away an unsent draft.
+        beforeUpdate() {
+          this.draft = this.text.value
+        },
+
         updated() {
+          if (this.text.value !== this.draft) this.text.value = this.draft
           this.resize()
         },
 
@@ -1067,6 +1102,22 @@ defmodule ConductorWeb.RunComponents do
   attr :item, :map, required: true
 
   @doc "One item of a transcript, as `transcript/3` and `add_entry/4` make them."
+  def transcript_item(%{item: %{kind: "user", from: "issue"}} = assigns) do
+    {issue, instructions} = split_issue_prompt(assigns.item.text)
+    assigns = assign(assigns, issue: issue, instructions: instructions)
+
+    ~H"""
+    <.chat_message from="issue" text={@issue} />
+    <div :if={@instructions} class="mt-2">
+      <.row id={"#{@item.id}-instructions"} text="Agent instructions">
+        <div class="prose prose-sm max-w-none text-xs text-fg-secondary">
+          {markdown(@instructions)}
+        </div>
+      </.row>
+    </div>
+    """
+  end
+
   def transcript_item(%{item: %{kind: "user"}} = assigns) do
     ~H"""
     <.chat_message from={@item.from} text={@item.text} />
@@ -1137,6 +1188,21 @@ defmodule ConductorWeb.RunComponents do
     """
   end
 
+  def transcript_item(%{item: %{kind: "background-result"}} = assigns) do
+    ~H"""
+    <.row
+      id={"#{@item.id}-result"}
+      text={@item.title}
+      meta={if @item.state == "completed", do: "Completed"}
+      note={if @item.state in ["failed", "error", "cancelled"], do: String.capitalize(@item.state)}
+    >
+      <div class="prose prose-sm max-w-none text-xs leading-[1.45] text-fg-secondary">
+        {markdown(@item.text)}
+      </div>
+    </.row>
+    """
+  end
+
   def transcript_item(%{item: %{kind: "synthetic"}} = assigns) do
     ~H"""
     <div
@@ -1148,20 +1214,30 @@ defmodule ConductorWeb.RunComponents do
     """
   end
 
-  # A note says what Conductor did; what it has to show for it (as the output of the setup) opens under the line.
+  # Setup output is a log in the details panel. Keep its summary visible when closed.
   def transcript_item(%{item: %{kind: "conductor.note"}} = assigns) do
+    output = Conductor.Text.printable(assigns.item.message["text"])
+    assigns = assign(assigns, output: unless(blank?(output), do: tool_output("shell", output)))
+
     ~H"""
-    <.rule :if={@item.message["text"] in [nil, ""]} text={@item.message["title"]} />
-    <details :if={@item.message["text"] not in [nil, ""]} data-note>
-      <summary class="cursor-pointer list-none rounded-field transition-colors hover:text-base-content [&::-webkit-details-marker]:hidden">
-        <.rule text={@item.message["title"]} />
+    <.rule :if={!@output} text={@item.message["title"]} />
+    <details :if={@output} data-note class="group open:pb-4">
+      <summary class="flex cursor-pointer list-none items-center gap-2 py-4 font-semibold transition-colors hover:text-link [&::-webkit-details-marker]:hidden">
+        <span data-rule>{@item.message["title"]}</span>
+        <.icon
+          name="hero-chevron-down-micro"
+          class="ml-auto size-4 motion-safe:transition-transform group-open:rotate-180"
+        />
       </summary>
       <pre
         tabindex="0"
         role="group"
         aria-label={@item.message["title"]}
-        class={[tool_pre(), wrap(), "mt-1.5 max-h-96! rounded-field border border-base-300!"]}
-      >{truncate(@item.message["text"], 8000)}</pre>
+        class={[
+          tool_pre(),
+          "max-h-80! whitespace-pre-wrap rounded-field border border-base-300! [overflow-wrap:anywhere]"
+        ]}
+      >{@output}</pre>
     </details>
     """
   end
@@ -1170,6 +1246,17 @@ defmodule ConductorWeb.RunComponents do
     ~H"""
     <div class="text-[11px] text-fg-tertiary">{@item.kind}</div>
     """
+  end
+
+  # Only fold the instructions appended by Conductor.Prompt. An issue may have
+  # its own heading with the same name.
+  defp split_issue_prompt(text) do
+    marker = ~r/\n## How to work\n\n(?=- You are in a git working tree of )/
+
+    case String.split(text, marker, parts: 2) do
+      [issue, instructions] -> {issue, instructions}
+      _ -> {text, nil}
+    end
   end
 
   attr :id, :string, required: true

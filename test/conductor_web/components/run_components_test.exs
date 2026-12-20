@@ -93,6 +93,39 @@ defmodule ConductorWeb.RunComponentsTest do
   end
 
   describe "transcript" do
+    test "only synthetic result envelopes are unwrapped and the body still uses safe Markdown" do
+      count = "<background-result-count>1</background-result-count>"
+      tag = ~s(<background-result kind="subagent" description="Test a > b">)
+
+      result = %{
+        "id" => "notice",
+        "type" => "synthetic",
+        "description" => "Test a > b",
+        "metadata" => %{"state" => "failed"},
+        "text" => """
+        #{count}
+        #{tag}
+        **Failed** <script>alert(1)</script>
+        </background-result>
+        """
+      }
+
+      {[result_item], _} = transcript("ses", "head", events([result]))
+      html = show(result_item)
+      assert text(html, "#ev-ses-notice-result [data-row-text]") == "Test a > b"
+      assert text(html, "summary [data-row-note]") =~ "Failed"
+      assert text(html, "details strong") == "Failed"
+      refute found?(html, "script")
+      refute text(html, "details") =~ "background-result"
+
+      assert {[], _} = transcript("ses", "head", events([%{result | "text" => count}]))
+
+      literal = "<background-result>example</background-result>"
+      prompt = Map.put(user(literal), "id", "prompt")
+      {[item], _} = transcript("ses", "head", events([prompt]))
+      assert text(show(item), "[data-from=issue] p") == literal
+    end
+
     test "real messages: each finished turn folds into one item where its first answer was" do
       {items, state} = transcript("ses", "head", events(@messages))
 
@@ -266,6 +299,21 @@ defmodule ConductorWeb.RunComponentsTest do
       write = done("t1", "write", %{"path" => "a.ex", "content" => "defmodule A"}, "Wrote")
       html = show(answer("msg_a", [write]))
       assert text(html, "[data-tool=write] > pre:not([data-tool-output])") == "defmodule A"
+    end
+
+    test "a background subagent shows the prompt without the parent's launch instructions" do
+      part =
+        done(
+          "s1",
+          "subagent",
+          %{"prompt" => "Check the tests"},
+          ~s(You will receive a <background-result kind="subagent"> message.)
+        )
+        |> put_in(["state", "metadata"], %{"status" => "running", "sessionID" => "ses_child"})
+
+      html = show(answer("msg_a", [part]))
+      assert found?(html, "#tool-s1 [data-tool-status=background]")
+      assert text(html, "#tool-s1 [data-subagent]") == "Check the tests"
     end
 
     test "subagents, todos, issue statuses and unknown tools" do

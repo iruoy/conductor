@@ -83,6 +83,72 @@ defmodule ConductorWeb.RunLiveTest do
   end
 
   describe "transcript" do
+    test "only the instructions generated for the initial issue start folded", %{
+      conn: conn,
+      project: project
+    } do
+      issue =
+        snapshot("shop-12", "Checkout", %{
+          "description" => "## How to work\n\nUse the existing API.",
+          "subtasks" => [snapshot("shop-13", "Build checkout", %{"blocked_by" => []})]
+        })
+
+      run = run_fixture(project, "shop-12", %{status: :running, issue_snapshot: issue})
+      prompt = Conductor.Prompt.render(issue, project, "feature/12", "main", run.id)
+      update(run.id, "ses_head", "head", [user("initial", prompt, 1), user("reply", prompt, 2)])
+      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
+
+      assert has_element?(view, "#transcript [data-from=issue]", "Use the existing API.")
+      assert has_element?(view, "#transcript [data-from=issue] h3", "Build checkout")
+      refute has_element?(view, "#transcript [data-from=issue]", "git working tree")
+      assert has_element?(view, "details#ev-ses_head-initial-instructions:not([open]) > summary")
+      assert has_element?(view, "#ev-ses_head-initial-instructions li", "git working tree")
+      assert has_element?(view, "#transcript [data-from=you]", "git working tree")
+    end
+
+    test "a subagent result folds into a named row on arrival and after reload", %{
+      conn: conn,
+      project: project
+    } do
+      run = run_fixture(project, "shop-50", %{status: :running})
+      sid = "ses_head50"
+      update(run.id, sid, "head", [user("u1", "Implement recovery", 1)])
+      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
+
+      result = %{
+        "id" => "result1",
+        "time" => %{"created" => 2},
+        "type" => "synthetic",
+        "description" => "Generate secure recovery flow",
+        "metadata" => %{"source" => "subagent", "childID" => "ses_child", "state" => "completed"},
+        "text" => """
+        <background-result kind="subagent" sessionID="ses_child" state="completed" description="Generate secure recovery flow">
+        #53 committed as `d85f517`.
+
+        - **19 assertions** passed.
+        </background-result>
+        """
+      }
+
+      update(run.id, sid, "head", [result])
+      {:ok, reloaded, _} = live(conn, ~p"/runs/#{run.id}")
+
+      for page <- [view, reloaded] do
+        row = "#ev-#{sid}-result1-result"
+
+        assert has_element?(
+                 page,
+                 row <> ":not([open]) > summary",
+                 "Generate secure recovery flow"
+               )
+
+        assert has_element?(page, row <> " [data-row-meta]", "Completed")
+        assert has_element?(page, row <> " code", "d85f517")
+        assert has_element?(page, row <> " li strong", "19 assertions")
+        refute has_element?(page, "#transcript", ~r/background-result|ses_child/)
+      end
+    end
+
     test "a finished turn folds into one closed row before its answer", %{
       conn: conn,
       project: project
@@ -269,20 +335,37 @@ defmodule ConductorWeb.RunLiveTest do
       assert_unique_ids(view)
     end
 
-    test "empty setup output does not create a Conductor tab, but real logs do", %{
+    test "setup output opens in run details without taking a conversation tab", %{
       conn: conn,
       project: project
     } do
       run = run_fixture(project, "setup-38", %{status: :running})
       Runs.record_note(run.id, "setup", %{"title" => "Setup script", "text" => " \n\t"})
       {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
-      refute has_element?(view, "#tab-conductor")
+      refute has_element?(view, "#conversations")
+      view |> element("#show-run-details") |> render_click()
       refute has_element?(view, "[data-note]")
 
-      Runs.record_note(run.id, "setup", %{"title" => "Setup script", "text" => "Installed"})
-      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
-      assert has_element?(view, "#tab-conductor")
-      assert has_element?(view, "[data-note] pre", "Installed")
+      Runs.record_note(run.id, "setup", %{"title" => "Setup script", "text" => "Installed <test>"})
+
+      update(run.id, "ses_head", "head", [user("u1", "Ready", 1)])
+      {:ok, reloaded, _} = live(conn, ~p"/runs/#{run.id}")
+
+      for page <- [view, reloaded] do
+        refute has_element?(page, "#tab-conductor")
+        assert has_element?(page, "#tab-ses_head[aria-selected=true]")
+        refute has_element?(page, "#run-notes [data-note]")
+        page |> element("#show-run-details") |> render_click()
+
+        assert has_element?(
+                 page,
+                 "#run-details-dialog #run-notes details[data-note] pre",
+                 "Installed <test>"
+               )
+
+        refute has_element?(page, "#transcript [data-note]")
+        assert has_element?(page, "#transcript [data-from=issue]", "Ready")
+      end
     end
   end
 
@@ -640,7 +723,15 @@ defmodule ConductorWeb.RunLiveTest do
       refute has_element?(view, "#retry")
       refute has_element?(view, "#run-error")
 
-      assert has_element?(view, "#run-project", "acme/1")
+      assert has_element?(
+               view,
+               "#show-run-details[aria-controls=run-details-dialog][aria-haspopup=dialog]"
+             )
+
+      assert has_element?(view, "dialog#run-details-dialog:not([open]) #close-run-details")
+      assert has_element?(view, "#run-details-dialog #run-project", "acme/1")
+      assert has_element?(view, "#run-details-dialog #run-timeline")
+      refute has_element?(view, "#run-sidebar")
       assert has_element?(view, "#run-repository", project.repo.name)
       refute has_element?(view, "#run-pr-link")
       assert has_element?(view, "#run-attempt", "1")
@@ -649,7 +740,7 @@ defmodule ConductorWeb.RunLiveTest do
 
       assert has_element?(view, "#prompt label[for=prompt-text]")
       assert has_element?(view, "#prompt textarea#prompt-text:not([disabled])")
-      assert has_element?(view, "#prompt-hint")
+      refute has_element?(view, "#prompt-hint")
       assert has_element?(view, "#prompt-submit")
       assert has_element?(view, "#prompt-stop")
     end
@@ -745,7 +836,7 @@ defmodule ConductorWeb.RunLiveTest do
       end)
     end
 
-    test "a completed run links its pull request from the details and offers no retry", %{
+    test "a completed run links its pull request from the header and offers no retry", %{
       conn: conn,
       project: project
     } do
@@ -759,12 +850,13 @@ defmodule ConductorWeb.RunLiveTest do
 
       assert has_element?(
                view,
-               "a#run-pr-link[href='https://github.com/acme/shop/pull/221']",
-               "#221"
+               "#run-header a#run-pr-link[href='https://github.com/acme/shop/pull/221']",
+               "PR #221"
              )
 
       refute has_element?(view, "#retry")
       refute has_element?(view, "#abort")
+      assert has_element?(view, "#prompt-hint", "same pull request")
     end
 
     test "shadow audit shows suggestions alongside unchanged chosen routing", %{
@@ -805,7 +897,12 @@ defmodule ConductorWeb.RunLiveTest do
         Runs.set_classifications(run, %{classifications: %{"#92" => suggested, "#93" => explicit}})
 
       {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
-      assert has_element?(view, "#classification-audit")
+
+      assert has_element?(
+               view,
+               "#run-details-dialog details#classification-audit:not([open]) > summary"
+             )
+
       assert has_element?(view, "[data-issue-key='#91']", "test/head")
       assert has_element?(view, "[data-issue-key='#92']", "test/high")
       assert has_element?(view, "[data-issue-key='#92']", "suggested · low")
@@ -813,6 +910,7 @@ defmodule ConductorWeb.RunLiveTest do
       assert has_element?(view, "[data-issue-key='#92']", "audit/judge")
       assert has_element?(view, "[data-issue-key='#93']", "test/low")
       assert has_element?(view, "[data-issue-key='#93']", "explicit · low")
+      refute has_element?(view, "[data-issue-key='#93']", "—/—")
     end
   end
 
