@@ -203,6 +203,11 @@ defmodule Conductor.Fixtures do
                   }
                 }
 
+              query =~ "mutation ResolveReviewThread" ->
+                send(test, {:github_resolve, variables["id"]})
+                thread = %{"id" => variables["id"], "isResolved" => true}
+                %{"resolveReviewThread" => %{"thread" => thread}}
+
               query =~ "mutation SetStatus" ->
                 send(test, {:github_status, variables["item"], variables["option"]})
                 %{"updateProjectV2ItemFieldValue" => %{"projectV2Item" => %{"id" => "x"}}}

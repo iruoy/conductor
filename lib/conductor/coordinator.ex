@@ -372,10 +372,31 @@ defmodule Conductor.Coordinator do
 
   defp handoff_pr(run, _base, _title) do
     case GitHub.pull_request(run.project.repo, run.pr_url) do
-      {:ok, %{"state" => "open", "merged" => false}} -> {:ok, run.pr_url}
-      {:ok, %{"merged" => true}} -> {:ok, run.pr_url}
-      {:ok, _} -> {:error, :pr_closed}
-      error -> error
+      {:ok, %{"state" => "open", "merged" => false}} ->
+        with :ok <- finish_review_fix(run), do: {:ok, run.pr_url}
+
+      {:ok, %{"merged" => true}} ->
+        {:ok, run.pr_url}
+
+      {:ok, _} ->
+        {:error, :pr_closed}
+
+      error ->
+        error
+    end
+  end
+
+  defp finish_review_fix(run) do
+    case Runs.review_fix(run.id) do
+      %{"status" => "fixing", "attempt" => previous} = fix ->
+        head =
+          Workspace.review_fix_head(run.project.repo, run.workspace_path, run.branch, previous)
+
+        status = if head, do: "pushed", else: "unchanged"
+        Runs.record_review_fix(run.id, Map.merge(fix, %{"pushed" => head, "status" => status}))
+
+      _ ->
+        :ok
     end
   end
 
@@ -394,7 +415,9 @@ defmodule Conductor.Coordinator do
         end
 
       {:ok, _closed} ->
-        conflict_status(run, Runs.conflict(run.id), nil)
+        with {:ok, _} <- fix_status(run, Runs.review_fix(run.id), nil, %{}) do
+          conflict_status(run, Runs.conflict(run.id), nil)
+        end
 
       error ->
         error
@@ -413,12 +436,13 @@ defmodule Conductor.Coordinator do
 
     sha = pr["headRefOid"]
     scope = %{"pr" => number, "base" => base, "head" => sha}
+    fix = if run.project.fix_codex_findings, do: review_fix(run.id, number, base)
     resolve? = automatic? or conflict["approval"] == scope
     review? = automatic? or conflict["approval"] == %{scope | "head" => conflict["attempt"]}
 
     action =
       if run.project.enabled,
-        do: AutoMerge.action(pr, run.branch, base, conflict),
+        do: AutoMerge.action(pr, run.branch, base, conflict, fix),
         else: :wait
 
     case {action, pr} do
@@ -429,6 +453,22 @@ defmodule Conductor.Coordinator do
 
       _ when not is_nil(approval) ->
         {:error, :stale_conflict}
+
+      {{:fix_findings, findings}, _} ->
+        with {:ok, _} <- conflict_status(run, conflict, nil) do
+          fix_findings(run, scope, findings, fix)
+        end
+
+      {:review_fix, _} ->
+        with :ok <- GitHub.request_review(repo, number, pr) do
+          fix_status(run, fix, "review_requested", %{"requested" => sha})
+        end
+
+      {{:resolve_finding, id}, _} ->
+        # Re-read the review and all discussions before resolving another thread or merging.
+        with :ok <- GitHub.resolve_review_thread(id) do
+          fix_status(run, fix, nil, %{"threads" => Map.delete(fix["threads"], id)})
+        end
 
       {:merge, _} ->
         with :ok <- GitHub.merge_pull_request(repo, number, sha) do
@@ -449,9 +489,44 @@ defmodule Conductor.Coordinator do
         conflict_status(run, conflict, status, %{"base" => base})
 
       _ ->
-        conflict_status(run, conflict, nil)
+        with {:ok, _} <- conflict_status(run, conflict, nil) do
+          if fix["status"] in ["queued", "workspace", "blocked"] or (fix && is_nil(pr)) do
+            fix_status(run, fix, nil, %{})
+          else
+            {:ok, run}
+          end
+        end
     end
   end
+
+  defp review_fix(run_id, number, base) do
+    case Runs.review_fix(run_id) do
+      fix when map_size(fix) == 0 -> fix
+      %{"pr" => ^number, "base" => ^base} = fix -> fix
+      _ -> nil
+    end
+  end
+
+  defp fix_findings(run, %{"pr" => number, "head" => sha} = scope, findings, previous) do
+    threads = Map.new(findings, &{&1.id, &1.comment_id})
+
+    attempt = %{
+      "status" => "fixing",
+      "pr" => number,
+      "base" => scope["base"],
+      "attempt" => sha,
+      "threads" => Map.merge(previous["threads"] || %{}, threads),
+      "pushed" => nil,
+      "requested" => nil
+    }
+
+    start_repair(run, previous, scope, attempt, &Runs.record_review_fix/2, fn ->
+      Runner.fix_findings(run.id, sha, Prompt.fix_findings(run, number, sha, findings))
+    end)
+  end
+
+  defp fix_status(run, previous, status, fields),
+    do: review_status(run, previous, status, fields, &Runs.record_review_fix/2)
 
   defp resolve_conflict(run, number, pr, base_sha, previous) do
     sha = pr["headRefOid"]

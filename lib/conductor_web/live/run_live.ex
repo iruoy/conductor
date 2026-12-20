@@ -16,6 +16,7 @@ defmodule ConductorWeb.RunLive do
        page_title: run.id,
        run: run,
        conflict: Runs.conflict(id),
+       review_fix: Runs.review_fix(id),
        conversations: conversations,
        retryable?: Runs.retryable?(run),
        continuable?: Runs.continuable?(run)
@@ -38,7 +39,12 @@ defmodule ConductorWeb.RunLive do
       <div id="run" class="flex h-[calc(100dvh-2.5rem)] flex-col">
         <div class="shrink-0 border-b border-base-300 bg-base-100">
           <div class="mx-auto max-w-5xl px-4 sm:px-6">
-            <.run_header run={@run} retryable?={@retryable?} conflict={@conflict} />
+            <.run_header
+              run={@run}
+              retryable?={@retryable?}
+              conflict={@conflict}
+              review_fix={@review_fix}
+            />
             <div :if={@conversations != []} class="flex items-center">
               <div
                 id="conversation-scroll"
@@ -321,6 +327,7 @@ defmodule ConductorWeb.RunLive do
 
   attr :retryable?, :boolean, required: true
   attr :conflict, :map, required: true
+  attr :review_fix, :map, required: true
 
   # The strip under the app header: where the run is, what it is and how it stands, and what can be done with it.
   defp run_header(assigns) do
@@ -372,6 +379,22 @@ defmodule ConductorWeb.RunLive do
         </a>
         <span id="run-started" class="inline-flex items-center gap-1 tabular-nums">
           <.icon name="hero-clock-micro" class="size-3.5" />{started(@run)}
+        </span>
+        <span
+          :if={
+            @review_fix["status"] && !@conflict["status"] &&
+              (@run.status == :completed ||
+                 (@run.status == :running && @review_fix["status"] == "fixing"))
+          }
+          id="run-review-fix"
+          role="status"
+          class={[
+            "inline-flex min-w-0 items-center gap-1",
+            @review_fix["status"] in ["workspace", "unchanged", "blocked"] && "text-chip-warning-fg"
+          ]}
+        >
+          <.icon name="hero-chat-bubble-left-ellipsis-micro" class="size-3.5 shrink-0" />
+          {review_fix_text(@review_fix["status"])}
         </span>
         <span
           :if={@conflict["status"] && @run.status in [:completed, :running]}
@@ -463,6 +486,14 @@ defmodule ConductorWeb.RunLive do
     </section>
     """
   end
+
+  defp review_fix_text("queued"), do: "Codex fix waiting for a free slot"
+  defp review_fix_text("blocked"), do: "Codex fix could not start · retrying on the next poll"
+  defp review_fix_text("workspace"), do: "Codex fix needs a clean checkout of the reviewed commit"
+  defp review_fix_text("fixing"), do: "Addressing Codex findings"
+  defp review_fix_text("unchanged"), do: "No new fix verified · check the workspace"
+  defp review_fix_text("pushed"), do: "Verifying the fix on GitHub"
+  defp review_fix_text("review_requested"), do: "Fresh Codex review requested"
 
   defp conflict_text(%{"status" => "review_requested"}), do: "Fresh Codex review requested"
 
@@ -1055,6 +1086,9 @@ defmodule ConductorWeb.RunLive do
 
   def handle_info({:conflict_updated, conflict}, socket),
     do: {:noreply, assign(socket, conflict: conflict)}
+
+  def handle_info({:review_fix_updated, fix}, socket),
+    do: {:noreply, assign(socket, review_fix: fix)}
 
   def handle_info({:question_withdrawn, _question}, socket),
     do: {:noreply, assign_questions(socket)}

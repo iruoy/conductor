@@ -83,6 +83,12 @@ defmodule Conductor.Config.Project do
       allow_nil? false
       default false
     end
+
+    attribute :fix_codex_findings, :boolean do
+      public? true
+      allow_nil? false
+      default false
+    end
   end
 
   relationships do

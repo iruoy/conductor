@@ -72,6 +72,10 @@ defmodule Conductor.OpenCode.Runner do
   def resolve_conflict(run_id, sha, text),
     do: call({:resume, run_id, text, "msg_conflict" <> hex(run_id) <> sha})
 
+  @doc "Delivers a single follow-up for all Codex findings on the reviewed commit."
+  def fix_findings(run_id, sha, text),
+    do: call({:resume, run_id, text, "msg_review" <> hex(run_id) <> sha})
+
   def abort(run_id), do: call({:abort, run_id})
 
   @doc """

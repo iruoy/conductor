@@ -151,6 +151,28 @@ defmodule ConductorWeb.RunLiveTest do
       refute has_element?(reloaded, "#run-conflict")
     end
 
+    test "a Codex follow-up shows its progress and is attributed to Conductor", %{
+      conn: conn,
+      project: project
+    } do
+      run = run_fixture(project, "shop-64", %{status: :completed, branch: "feature/64"})
+      update(run.id, "ses_head", "head", [user("u1", "Admin portal", 1)])
+      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
+      refute has_element?(view, "#run-review-fix")
+      assert :ok = Runs.record_review_fix(run.id, %{"status" => "queued"})
+      assert has_element?(view, "#run-review-fix", "waiting for a free slot")
+      {:ok, _} = Runs.resume_review(run)
+      assert :ok = Runs.record_review_fix(run.id, %{"status" => "fixing"})
+      update(run.id, "ses_head", "head", [user("msg_review123", "Address findings", 2)])
+      assert has_element?(view, "#run-review-fix", "Addressing Codex findings")
+      assert has_element?(view, "#transcript [data-from=conductor]", "Address findings")
+      {:ok, reloaded, _} = live(conn, ~p"/runs/#{run.id}")
+      assert has_element?(reloaded, "#run-review-fix", "Addressing Codex findings")
+      refute has_element?(reloaded, "#tab-conductor")
+      assert :ok = Runs.record_review_fix(run.id, %{})
+      refute has_element?(reloaded, "#run-review-fix")
+    end
+
     test "only the instructions generated for the initial issue start folded", %{
       conn: conn,
       project: project

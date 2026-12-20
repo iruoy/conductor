@@ -67,6 +67,19 @@ defmodule ConductorWeb.DashboardLiveTest do
     assert has_element?(view, "#live-log")
   end
 
+  test "the live log stays open during automatic review follow-ups", %{
+    conn: conn,
+    project: project
+  } do
+    run = run_fixture(project, "shop-1", %{status: :completed})
+    {:ok, view, _} = live(conn, ~p"/")
+    view |> element("#log-#{run.id}") |> render_click()
+
+    :ok = Runs.record_conflict(run.id, %{"status" => "queued", "base" => "main"})
+    :ok = Runs.record_review_fix(run.id, %{"status" => "fixing"})
+    assert has_element?(view, "#live-log a[href='/runs/#{run.id}']")
+  end
+
   test "lists runs, streams the live log, and retries", %{conn: conn, project: project} do
     run = run_fixture(project, "shop-1", %{status: :failed, error: "boom"})
     {:ok, view, html} = live(conn, ~p"/")

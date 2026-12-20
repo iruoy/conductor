@@ -107,6 +107,7 @@ defmodule ConductorWeb.ConfigLiveTest do
 
     view |> element("#edit-project-#{project.id}") |> render_click()
     assert has_element?(view, "#project_resolve_conflicts:not(:checked)")
+    assert has_element?(view, "#project_fix_codex_findings:not(:checked)")
     view |> form("#project-form", project: %{project_number: "0"}) |> render_change()
     assert has_element?(view, "#project-form", "must be greater than 0")
     view |> form("#project-form", project: %{project_number: "0"}) |> render_submit()
@@ -114,7 +115,7 @@ defmodule ConductorWeb.ConfigLiveTest do
 
     view
     |> form("#project-form",
-      project: %{project_number: "2", resolve_conflicts: true}
+      project: %{project_number: "2", resolve_conflicts: true, fix_codex_findings: true}
     )
     |> render_submit()
 
@@ -123,8 +124,10 @@ defmodule ConductorWeb.ConfigLiveTest do
     assert Config.get_project!(project.id).resolve_conflicts
     view |> element("#edit-project-#{project.id}") |> render_click()
     assert has_element?(view, "#project_resolve_conflicts[checked]")
+    assert has_element?(view, "#project_fix_codex_findings[checked]")
     view |> form("#project-form", project: %{resolve_conflicts: false}) |> render_submit()
     refute Config.get_project!(project.id).resolve_conflicts
+    assert Config.get_project!(project.id).fix_codex_findings
   end
 
   test "model settings keep choices on errors and support fallback and saved models", %{

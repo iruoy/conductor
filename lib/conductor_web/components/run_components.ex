@@ -284,7 +284,7 @@ defmodule ConductorWeb.RunComponents do
     from =
       cond do
         state.role != "head" -> "head"
-        String.starts_with?(entry, "msg_conflict") -> "conductor"
+        String.starts_with?(entry, ["msg_conflict", "msg_review"]) -> "conductor"
         state.first == entry -> "issue"
         true -> "you"
       end

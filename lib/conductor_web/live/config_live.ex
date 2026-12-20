@@ -412,6 +412,19 @@ defmodule ConductorWeb.ConfigLive do
               placeholder="assignee:conductor-bot is:open"
             />
             <div class="space-y-1">
+              <.input
+                field={@project_form[:fix_codex_findings]}
+                type="checkbox"
+                label="Fix Codex review findings automatically"
+                aria-describedby="project-findings-help"
+              />
+              <p id="project-findings-help" class="text-xs text-fg-secondary">
+                The agent can fix findings on open and future pull requests, run checks, push to the
+                same branch and request a fresh review. After a clean review, Conductor resolves
+                only the Codex threads it addressed that have no replies.
+              </p>
+            </div>
+            <div class="space-y-1">
               <%= if @global_repairs? do %>
                 <p class="text-[13px]">Automatic conflict resolution is enabled for all projects.</p>
               <% else %>

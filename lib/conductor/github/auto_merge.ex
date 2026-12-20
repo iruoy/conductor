@@ -6,17 +6,26 @@ defmodule Conductor.GitHub.AutoMerge do
 
   @codex %{"__typename" => "Bot", "login" => "chatgpt-codex-connector"}
   @summary "<!-- codex-pull-request-review-summary -->"
+  @finding "<!-- codex-code-review-finding:v1 -->"
   @state ~r/\A\s*<!-- codex-review-state:v1 (\{[^\r\n]*\}) -->/
 
   def ready?(pr, branch, base), do: action(pr, branch, base) == :merge
 
   # A conflicting PR must pass the same review and ownership checks as a clean one.
   # Never send the agent back to a branch on the strength of a conflict alone.
-  def action(pr, branch, base, conflict \\ %{}) do
+  def action(pr, branch, base, conflict \\ %{}, fix \\ nil) do
     if eligible?(pr, branch, base) do
-      case verdict(pr["comments"]["nodes"]) do
-        {:clean, reviewed} -> clean_action(pr, reviewed, conflict)
-        _ -> :wait
+      open = Enum.reject(pr["reviewThreads"]["nodes"], & &1["isResolved"])
+
+      case {verdict(pr["comments"]["nodes"]), open} do
+        {{:clean, reviewed}, []} ->
+          clean_action(pr, reviewed, conflict)
+
+        {{result, reviewed}, _} when is_map(fix) ->
+          findings_action(pr["headRefOid"], result, reviewed, open, fix)
+
+        _ ->
+          :wait
       end
     else
       :wait
@@ -44,6 +53,76 @@ defmodule Conductor.GitHub.AutoMerge do
     end
   end
 
+  # GitHub can leave a finding open and even mark it current after a push. Use the
+  # original review commit and the exact thread/comment pair sent to this run.
+  defp findings_action(sha, result, reviewed, open, fix) do
+    tracked = fix["threads"] || %{}
+    findings = Enum.map(open, &finding/1)
+    {previous, current} = Enum.split_with(findings, &(&1 && tracked[&1.id] == &1.comment_id))
+    pushed? = sha == fix["pushed"] and sha != fix["attempt"]
+
+    cond do
+      Enum.any?(findings, &is_nil/1) or (previous != [] and not pushed?) ->
+        :wait
+
+      result == :findings and reviewed == sha and sha != fix["attempt"] and current != [] and
+          Enum.all?(current, &(&1.sha == sha and not &1.outdated)) ->
+        {:fix_findings, current}
+
+      result == :findings and pushed? and reviewed == fix["attempt"] and current == [] and
+          fix["requested"] != sha ->
+        :review_fix
+
+      result == :clean and pushed? and reviewed == sha and current == [] and previous != [] ->
+        {:resolve_finding, hd(previous).id}
+
+      true ->
+        :wait
+    end
+  end
+
+  defp finding(%{
+         "id" => id,
+         "path" => path,
+         "line" => line,
+         "isOutdated" => outdated,
+         "comments" => %{
+           "totalCount" => 1,
+           "nodes" => [
+             %{
+               "id" => comment_id,
+               "author" => @codex,
+               "editor" => editor,
+               "originalCommit" => %{"oid" => sha},
+               "pullRequestReview" => %{"state" => "COMMENTED", "commit" => %{"oid" => sha}},
+               "body" => body
+             }
+           ]
+         }
+       })
+       when is_binary(id) and is_binary(comment_id) and is_binary(path) and is_boolean(outdated) and
+              editor in [nil, @codex] and is_binary(body) do
+    text = String.trim_trailing(body)
+
+    if sha?(sha) and String.ends_with?(text, @finding) do
+      description = text |> String.replace_suffix(@finding, "") |> String.trim()
+
+      if description != "" do
+        %{
+          id: id,
+          comment_id: comment_id,
+          sha: sha,
+          outdated: outdated,
+          path: path,
+          line: line,
+          body: description
+        }
+      end
+    end
+  end
+
+  defp finding(_), do: nil
+
   defp eligible?(
          %{
            "state" => "OPEN",
@@ -66,7 +145,10 @@ defmodule Conductor.GitHub.AutoMerge do
               decision in [nil, "APPROVED"] and is_list(comments) do
     sha?(sha) and (is_nil(checks) or match?(%{"state" => "SUCCESS"}, checks)) and
       all?(pr["latestOpinionatedReviews"], &match?(%{"state" => "APPROVED"}, &1)) and
-      all?(pr["reviewThreads"], &match?(%{"isResolved" => true}, &1))
+      all?(
+        pr["reviewThreads"],
+        &match?(%{"isResolved" => resolved} when is_boolean(resolved), &1)
+      )
   end
 
   defp eligible?(_, _, _), do: false
@@ -89,7 +171,13 @@ defmodule Conductor.GitHub.AutoMerge do
          [_, json] <- Regex.run(@state, body),
          {:ok, %{"code_review" => %{"commit_sha" => sha} = code} = state} <- JSON.decode(json),
          true <- sha?(sha) and security_clear?(state["security_review"], sha) do
-      if clean?(code, sha), do: {:clean, sha}
+      case code do
+        %{"status" => "completed", "has_any_findings" => true, "has_unresolved_findings" => true} ->
+          {:findings, sha}
+
+        _ ->
+          if clean?(code, sha), do: {:clean, sha}
+      end
     else
       _ -> nil
     end

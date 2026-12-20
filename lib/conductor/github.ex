@@ -115,7 +115,21 @@ defmodule Conductor.GitHub do
         reviewDecision
         reviewRequests(first: 1) { totalCount }
         latestOpinionatedReviews(first: 100) { nodes { state } pageInfo { hasNextPage } }
-        reviewThreads(first: 100) { nodes { isResolved } pageInfo { hasNextPage } }
+        reviewThreads(first: 100) {
+          nodes {
+            id isResolved isOutdated path line
+            comments(first: 1) {
+              totalCount
+              nodes {
+                id author { __typename login } editor { __typename login }
+                originalCommit { oid }
+                pullRequestReview { state commit { oid } }
+                body
+              }
+            }
+          }
+          pageInfo { hasNextPage }
+        }
         commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
         comments(last: 100) {
           nodes { author { __typename login } editor { __typename login } body }
@@ -617,6 +631,26 @@ defmodule Conductor.GitHub do
         {:ok, _} -> {:error, "GitHub did not confirm the review request on PR ##{number}"}
         error -> error
       end
+    end
+  end
+
+  @resolve_thread """
+  mutation ResolveReviewThread($id: ID!) {
+    resolveReviewThread(input: {threadId: $id}) { thread { id isResolved } }
+  }
+  """
+
+  @doc "Resolves one verified Codex finding. The next poll rechecks the PR before merging."
+  def resolve_review_thread(id) do
+    case graphql(@resolve_thread, %{id: id}) do
+      {:ok, %{"resolveReviewThread" => %{"thread" => %{"id" => ^id, "isResolved" => true}}}} ->
+        :ok
+
+      {:ok, _} ->
+        {:error, "GitHub did not confirm the review thread was resolved"}
+
+      error ->
+        error
     end
   end
 

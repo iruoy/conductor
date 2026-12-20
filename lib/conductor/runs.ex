@@ -358,6 +358,9 @@ defmodule Conductor.Runs do
   @doc "The last merge conflict and its follow-up, retained across polls and restarts."
   def conflict(run_id), do: review_event(run_id, "conflict")
 
+  @doc "The last automatic Codex fix, including the threads assigned to this run."
+  def review_fix(run_id), do: review_event(run_id, "review_fix")
+
   defp review_event(run_id, key) do
     Event
     |> Ash.Query.filter(run_id == ^run_id and conversation == "conductor" and entry == ^key)
@@ -373,6 +376,9 @@ defmodule Conductor.Runs do
   # successfully before starting the agent.
   def record_conflict(run_id, payload),
     do: record_review_event(run_id, "conflict", :conflict_updated, payload)
+
+  def record_review_fix(run_id, payload),
+    do: record_review_event(run_id, "review_fix", :review_fix_updated, payload)
 
   defp record_review_event(run_id, key, tag, payload) do
     attrs = row(run_id, "conductor", "conductor", key, nil, "conductor." <> key, payload)

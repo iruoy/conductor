@@ -91,6 +91,18 @@ defmodule Conductor.Workspace do
       )
   end
 
+  @doc "Pin the agent's new commit at hand-off. A later poll must see the same commit on GitHub."
+  def review_fix_head(repo, path, branch, previous) do
+    with true <- is_binary(path) and File.dir?(path),
+         head when is_binary(head) and head != previous <- git_output(path, ["rev-parse", "HEAD"]),
+         true <- matches_pr?(repo, path, branch, head),
+         :ok <- git(path, ["merge-base", "--is-ancestor", previous, head]) do
+      head
+    else
+      _ -> nil
+    end
+  end
+
   @doc "The pushed fix must contain both the reviewed commit and the base that conflicted with it."
   def includes_merge?(path, head, previous, base) do
     Enum.all?([previous, base], fn commit ->

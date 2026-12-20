@@ -124,6 +124,26 @@ GitHub must report a clean merge state with no pending review requests, requeste
 threads or unsuccessful checks. Conductor requests a merge commit and supplies the reviewed SHA so
 GitHub can reject the merge if the branch changes. A rejected merge leaves the run in review.
 
+### Automatic Codex fixes
+
+Under **Config**, edit the project and select **Fix Codex review findings automatically**.
+This is off by default and independent of merge conflict resolution. It applies to open and
+future PRs on the next poll.
+
+When a completed Codex review flags the current commit, Conductor sends the findings together
+to the original agent. Only unresolved Codex findings from that commit with no replies qualify.
+Human discussions, drafts, manual holds and pending checks pause automation. Conductor waits
+for a free slot and a clean checkout of the reviewed branch. The run header shows progress.
+
+The agent is asked to reproduce the issues, add regression tests, run the repository checks and
+push to the same branch. Conductor records each attempt to avoid repeating work on an unchanged
+commit. Once GitHub shows the agent's new commit, Conductor requests a fresh review if one hasn't
+started. A new review can trigger another round of fixes.
+
+After a clean review of the fix, Conductor can resolve the original Codex threads it sent to
+the agent if they still have no replies. It rechecks GitHub before each resolution and again
+before merging. All the usual [merge checks](#automatic-merges) still apply.
+
 ### Merge conflicts
 
 The run header shows when GitHub reports a conflict with the base branch. Once the other review

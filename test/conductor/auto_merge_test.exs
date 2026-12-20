@@ -190,6 +190,105 @@ defmodule Conductor.AutoMergeTest do
     end
   end
 
+  defp thread(sha, id \\ "one", text \\ "Recover abandoned runs") do
+    comment = %{
+      "id" => "comment-" <> id,
+      "author" => @codex,
+      "editor" => nil,
+      "originalCommit" => %{"oid" => sha},
+      "pullRequestReview" => %{"state" => "COMMENTED", "commit" => %{"oid" => sha}},
+      "body" => "#{text}\n\n<!-- codex-code-review-finding:v1 -->"
+    }
+
+    %{
+      "id" => id,
+      "isResolved" => false,
+      "isOutdated" => false,
+      "path" => "src/Repository/SynchronizationRunRepository.php",
+      "line" => 33,
+      "comments" => %{"totalCount" => 1, "nodes" => [comment]}
+    }
+  end
+
+  defp flagged(sha, threads) do
+    code = %{
+      @clean
+      | "commit_sha" => sha,
+        "has_any_findings" => true,
+        "has_unresolved_findings" => true
+    }
+
+    review([summary(code)])
+    |> at_head(sha)
+    |> put_in(["reviewThreads", "nodes"], threads)
+  end
+
+  defp action(pr, fix \\ %{}), do: AutoMerge.action(pr, "feature/1", "main", %{}, fix)
+
+  test "only current, standalone Codex findings can trigger a fix" do
+    original = thread(@sha)
+    pr = flagged(@sha, [original, thread(@sha, "two")])
+    assert {:fix_findings, [%{id: "one"}, %{id: "two"}]} = action(pr)
+    assert :wait = action(pr, nil)
+    assert :wait = action(pr, %{"attempt" => @sha})
+    assert :wait = action(flagged(@sha, []))
+    assert :wait = action(at_head(pr, String.duplicate("a", 40)))
+    assert :wait = action(put_in(pr, ["reviewThreads", "pageInfo", "hasNextPage"], true))
+    assert :wait = action(put_in(pr, ["reviewRequests", "totalCount"], 1))
+    assert :wait = action(%{pr | "isDraft" => true})
+    assert :wait = action(%{pr | "isCrossRepository" => true})
+    assert :wait = action(%{pr | "reviewDecision" => "CHANGES_REQUESTED"})
+    assert :wait = action(%{pr | "headRefName" => "another"})
+
+    human = %{"__typename" => "User", "login" => @codex["login"]}
+    comment = ["comments", "nodes", Access.at(0)]
+
+    for other <- [
+          %{"isResolved" => false},
+          %{original | "isOutdated" => true},
+          put_in(original, ["comments", "totalCount"], 2),
+          put_in(original, comment ++ ["author"], human),
+          put_in(original, comment ++ ["editor"], human),
+          put_in(original, comment ++ ["body"], "A comment"),
+          put_in(original, comment ++ ["pullRequestReview", "state"], "DISMISSED"),
+          put_in(original, comment ++ ["originalCommit", "oid"], String.duplicate("a", 40)),
+          thread(String.duplicate("a", 40))
+        ] do
+      assert :wait = action(flagged(@sha, [thread(@sha, "two"), other]))
+    end
+  end
+
+  test "a second review can add findings but cannot authorize unrelated or changed threads" do
+    next = String.duplicate("b", 40)
+    fix = %{"attempt" => @sha, "pushed" => next, "threads" => %{"one" => "comment-one"}}
+    old = thread(@sha)
+    fresh = thread(next, "two")
+    assert {:fix_findings, [%{id: "two"}]} = action(flagged(next, [old, fresh]), fix)
+    assert :wait = action(flagged(next, [old]), fix)
+    assert :wait = action(at_head(flagged(@sha, [old]), String.duplicate("c", 40)), fix)
+
+    clean =
+      review([summary(%{@clean | "commit_sha" => next})])
+      |> at_head(next)
+      |> put_in(["reviewThreads", "nodes"], [old])
+
+    assert {:resolve_finding, "one"} = action(clean, fix)
+    assert :wait = action(clean)
+    assert :wait = action(clean, %{fix | "pushed" => @sha})
+    assert :wait = action(clean, %{fix | "threads" => %{"one" => "different"}})
+    assert :wait = action(put_in(clean, ["reviewThreads", "nodes"], [old, fresh]), fix)
+
+    assert :wait =
+             action(
+               put_in(
+                 clean,
+                 ["reviewThreads", "nodes", Access.at(0), "comments", "totalCount"],
+                 2
+               ),
+               fix
+             )
+  end
+
   describe "automatic review follow-ups" do
     @describetag :tmp_dir
 
@@ -209,7 +308,8 @@ defmodule Conductor.AutoMergeTest do
         project_fixture(%{
           repo: repo,
           enabled: true,
-          resolve_conflicts: context[:repairs] || false
+          resolve_conflicts: context[:repairs] || false,
+          fix_codex_findings: context[:fixes] || false
         })
 
       settings_fixture()
@@ -238,6 +338,116 @@ defmodule Conductor.AutoMergeTest do
 
       stub_github(status: "Review", review: dirty)
       %{run: run, path: path, dirty: dirty}
+    end
+
+    @tag fixes: true
+    test "a finding resumes the head, requests one review of its push and closes the old thread before merge",
+         %{run: run, path: path, dirty: dirty} do
+      Application.put_env(:conductor, :resolve_conflicts, false)
+      sha = dirty["headRefOid"]
+      original = thread(sha, "one", "Recover abandoned runs [fake:hang]")
+      pr = flagged(sha, [original])
+      stub_github(status: "Backlog", review: pr)
+      assert :ok = Poller.poll()
+      assert Runs.review_fix(run.id) == %{}
+      settings_fixture(%{max_concurrent: 0})
+      stub_github(status: "Review", review: pr)
+      assert :ok = Poller.poll()
+      assert Runs.review_fix(run.id)["status"] == "queued"
+      settings_fixture()
+      session = Conductor.FakeOpenCode.head(run.id)
+      assert :ok = Poller.poll()
+      assert Runs.get_run!(run.id).status == :running
+      assert Runs.review_fix(run.id)["attempt"] == sha
+      assert :ok = Poller.poll()
+
+      assert [%{"text" => prompt}] =
+               for(
+                 %{"id" => "msg_review" <> _} = message <-
+                   Conductor.FakeOpenCode.messages(session),
+                 do: message
+               )
+
+      for text <- [sha, run.branch, "mix test", original["path"], "Recover abandoned runs"] do
+        assert prompt =~ text
+      end
+
+      refute prompt =~ "codex-code-review-finding"
+
+      pushed = commit(path, "fix")
+      git!(path, ["push", "origin", run.branch])
+      Conductor.FakeOpenCode.settle(run.id, "completed")
+      assert_receive {:run_updated, %{status: :completed}}, 5_000
+      assert Runs.get_run!(run.id).pr_url == run.pr_url
+      assert Runs.review_fix(run.id)["pushed"] == pushed
+      # GitHub hasn't seen the push yet.
+      assert :ok = Poller.poll()
+      refute_received {:github_comment, _, _}
+      stub_github(status: "Review", review: at_head(pr, pushed))
+      assert :ok = Poller.poll()
+      assert_received {:github_comment, "1", "@codex review" <> request}
+      assert request =~ pushed
+      assert :ok = Poller.poll()
+      refute_received {:github_comment, _, _}
+      refute_received {:github_resolve, _}
+      refute_received {:github_merge, _, _}
+
+      # Like PR #90, GitHub still shows the original unresolved thread as current.
+      clean =
+        review([summary(%{@clean | "commit_sha" => pushed})])
+        |> at_head(pushed)
+        |> put_in(["reviewThreads", "nodes"], [original])
+
+      stub_github(status: "Review", review: clean)
+      assert :ok = Poller.poll()
+      assert_received {:github_resolve, "one"}
+      assert :ok = Poller.poll()
+      refute_received {:github_resolve, _}
+      refute_received {:github_merge, _, _}
+      closed = put_in(clean, ["reviewThreads", "nodes", Access.at(0), "isResolved"], true)
+      stub_github(status: "Review", review: closed)
+      assert :ok = Poller.poll()
+      assert_received {:github_merge, "1", %{"sha" => ^pushed}}
+      assert Runs.get_run!(run.id).status == :merged
+    end
+
+    test "conflict automation alone does not grant permission to fix findings", %{
+      run: run,
+      dirty: dirty
+    } do
+      sha = dirty["headRefOid"]
+      stub_github(status: "Review", review: flagged(sha, [thread(sha)]))
+      assert :ok = Poller.poll()
+      assert Runs.review_fix(run.id) == %{}
+      assert Runs.get_run!(run.id).status == :completed
+      refute_received {:github_comment, _, _}
+      refute_received {:github_resolve, _}
+    end
+
+    @tag fixes: true
+    test "local changes block dispatch and an unchanged attempt cannot repeat", %{
+      run: run,
+      path: path,
+      dirty: dirty
+    } do
+      sha = dirty["headRefOid"]
+      pr = flagged(sha, [thread(sha)])
+      stub_github(status: "Review", review: pr)
+      File.write!(Path.join(path, "untracked"), "work in progress")
+      assert :ok = Poller.poll()
+      assert Runs.review_fix(run.id)["status"] == "workspace"
+      File.rename!(Path.join(path, "untracked"), Path.join(Path.dirname(path), "saved"))
+      assert :ok = Poller.poll()
+      assert_receive {:run_updated, %{status: :completed}}, 5_000
+      assert Runs.review_fix(run.id)["status"] == "unchanged"
+      assert :ok = Poller.poll()
+      assert Runs.get_run!(run.id).status == :completed
+      next = commit(path, "unrelated")
+      git!(path, ["push", "origin", run.branch])
+      stub_github(status: "Review", review: at_head(pr, next))
+      assert :ok = Poller.poll()
+      refute_received {:github_comment, _, _}
+      refute_received {:github_resolve, _}
     end
 
     @tag repairs: true
