@@ -18,6 +18,7 @@ if config_env() != :test do
   config :conductor, Conductor.GitHub, token: System.get_env("GITHUB_TOKEN")
 
   config :conductor,
+    resolve_conflicts: System.get_env("CONDUCTOR_RESOLVE_CONFLICTS") == "true",
     workspace_root: System.get_env("CONDUCTOR_WORKSPACES", "~/conductor-workspaces")
 
   secret = fn -> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false) end

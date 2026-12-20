@@ -110,6 +110,7 @@ defmodule Conductor.GitHub do
         headRefName
         headRefOid
         baseRefName
+        baseRef { target { oid } }
         mergeStateStatus
         reviewDecision
         reviewRequests(first: 1) { totalCount }
@@ -596,6 +597,28 @@ defmodule Conductor.GitHub do
   end
 
   def pull_request(_repo, _url), do: {:error, "No pull request recorded"}
+
+  @doc "Asks Codex to review a pushed fix. The marker survives an ambiguous HTTP result."
+  def request_review(repo, number, pr) do
+    body = "@codex review\n\n<!-- conductor-review:#{pr["headRefOid"]} -->"
+
+    if Enum.any?(pr["comments"]["nodes"], &(&1["body"] == body)) do
+      :ok
+    else
+      with {:ok, %{"id" => _}} <-
+             request(
+               method: :post,
+               url: "#{repo_path(repo)}/issues/#{number}/comments",
+               json: %{body: body},
+               retry: false
+             ) do
+        :ok
+      else
+        {:ok, _} -> {:error, "GitHub did not confirm the review request on PR ##{number}"}
+        error -> error
+      end
+    end
+  end
 
   @doc "Merges only the reviewed commit. If the branch moved, GitHub rejects the request."
   def merge_pull_request(repo, number, sha) do

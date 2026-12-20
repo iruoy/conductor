@@ -66,8 +66,11 @@ defmodule Conductor.Coordinator do
   def message(run_id, text),
     do: call({:message, run_id, text}, 60_000)
 
-  @doc "Syncs the board, merges clean Codex reviews and marks runs done only on GitHub confirmation."
+  @doc "Syncs the board, follows up on Codex reviews and marks runs done only on GitHub confirmation."
   def sync_review(run_id), do: call({:sync_review, run_id}, 60_000)
+
+  @doc "Approve one repair of the reviewed commit shown on the run page, including its follow-up review."
+  def resolve_once(run_id, head), do: call({:resolve_once, run_id, head}, 60_000)
 
   # The pages are served while the Coordinator starts (after opencode) or restarts with it.
   defp call(message, timeout \\ 5_000) do
@@ -133,6 +136,21 @@ defmodule Conductor.Coordinator do
 
   def handle_call({:sync_review, run_id}, _from, state) do
     {:reply, refresh_review(Runs.get_run!(run_id)), state}
+  end
+
+  def handle_call({:resolve_once, run_id, head}, _from, state) do
+    run = Runs.get_run!(run_id)
+
+    result =
+      with %Run{status: :completed, project: %{enabled: true}} <- run,
+           %{"status" => "manual", "head" => ^head, "pr" => number, "base" => base}
+           when is_binary(head) <- Runs.conflict(run_id) do
+        refresh_review(run, %{"pr" => number, "base" => base, "head" => head})
+      else
+        _ -> {:error, :stale_conflict}
+      end
+
+    {:reply, result, state}
   end
 
   def handle_call({:message, run_id, text}, _from, state) do
@@ -363,36 +381,152 @@ defmodule Conductor.Coordinator do
 
   defp send_message(run_id, text), do: Runner.message(run_id, text)
 
-  defp refresh_review(%Run{status: :completed} = run) do
+  defp refresh_review(run, approval \\ nil)
+
+  defp refresh_review(%Run{status: :completed} = run, approval) do
     case GitHub.pull_request(run.project.repo, run.pr_url) do
       {:ok, %{"merged" => true}} ->
         mark_merged(run)
 
       {:ok, %{"state" => "open", "number" => number}} ->
         with {:ok, review} <- GitHub.review(run.project, GitHub.number(run.issue_key), number) do
-          sync_open_pr(run, number, review)
+          sync_open_pr(run, number, review, approval)
         end
 
       {:ok, _closed} ->
-        {:ok, run}
+        conflict_status(run, Runs.conflict(run.id), nil)
 
       error ->
         error
     end
   end
 
-  defp refresh_review(run), do: {:ok, run}
+  defp refresh_review(run, _approval), do: {:ok, run}
 
-  defp sync_open_pr(run, number, pr) do
+  defp sync_open_pr(run, number, pr, approval) do
     repo = run.project.repo
     base = Workspace.base_branch(repo, run.workspace_path)
+    conflict = Runs.conflict(run.id)
 
-    if run.project.enabled and AutoMerge.ready?(pr, run.branch, base) do
-      with :ok <- GitHub.merge_pull_request(repo, number, pr["headRefOid"]) do
-        mark_merged(run)
+    automatic? =
+      run.project.resolve_conflicts or Application.get_env(:conductor, :resolve_conflicts, false)
+
+    sha = pr["headRefOid"]
+    scope = %{"pr" => number, "base" => base, "head" => sha}
+    resolve? = automatic? or conflict["approval"] == scope
+    review? = automatic? or conflict["approval"] == %{scope | "head" => conflict["attempt"]}
+
+    action =
+      if run.project.enabled,
+        do: AutoMerge.action(pr, run.branch, base, conflict),
+        else: :wait
+
+    case {action, pr} do
+      # Only persist permission after a fresh GitHub read. If queued, the same checks
+      # run again before the agent starts and before requesting its follow-up review.
+      {{:resolve, base_sha}, _} when approval == scope ->
+        resolve_conflict(run, number, pr, base_sha, Map.put(conflict, "approval", scope))
+
+      _ when not is_nil(approval) ->
+        {:error, :stale_conflict}
+
+      {:merge, _} ->
+        with :ok <- GitHub.merge_pull_request(repo, number, sha) do
+          mark_merged(run)
+        end
+
+      {{:resolve, base_sha}, _} when resolve? ->
+        resolve_conflict(run, number, pr, base_sha, conflict)
+
+      {{:resolve, _}, _} ->
+        conflict_status(run, conflict, "manual", Map.put(scope, "approval", nil))
+
+      {:review_resolution, _} when review? ->
+        review_resolution(run, number, pr, conflict)
+
+      {_, %{"mergeStateStatus" => "DIRTY", "baseRefName" => ^base}} ->
+        status = if conflict["attempt"] == sha, do: "unresolved", else: "blocked"
+        conflict_status(run, conflict, status, %{"base" => base})
+
+      _ ->
+        conflict_status(run, conflict, nil)
+    end
+  end
+
+  defp resolve_conflict(run, number, pr, base_sha, previous) do
+    sha = pr["headRefOid"]
+    base = %{"base" => pr["baseRefName"]}
+
+    conflict =
+      Map.merge(base, %{
+        "status" => "resolving",
+        "base_sha" => base_sha,
+        "attempt" => sha,
+        "requested" => nil
+      })
+
+    start_repair(run, previous, base, conflict, &Runs.record_conflict/2, fn ->
+      Runner.resolve_conflict(run.id, sha, Prompt.resolve_conflict(run, number, conflict))
+    end)
+  end
+
+  # Reserve the reviewed commit before dispatch. A rejected turn must release the
+  # reservation so that the next poll can try again after rechecking GitHub.
+  defp start_repair(run, previous, scope, attempt, record, resume) do
+    sha = attempt["attempt"]
+
+    with :ok <- review_resumable(run),
+         true <- Workspace.matches_pr?(run.project.repo, run.workspace_path, run.branch, sha),
+         :ok <- record.(run.id, Map.merge(previous, attempt)) do
+      case start_review_turn(run, resume) do
+        {:ok, _} ->
+          {:ok, Runs.get_run!(run.id)}
+
+        {:error, _} = error ->
+          record.(run.id, previous |> Map.merge(scope) |> Map.put("status", "blocked"))
+          error
       end
     else
+      {:error, :concurrency_limit} -> review_status(run, previous, "queued", scope, record)
+      {:error, :workspace_unavailable} -> review_status(run, previous, "workspace", scope, record)
+      false -> review_status(run, previous, "workspace", scope, record)
+      error -> error
+    end
+  end
+
+  defp review_resolution(run, number, pr, conflict) do
+    sha = pr["headRefOid"]
+    path = run.workspace_path
+    repo = run.project.repo
+
+    cond do
+      conflict["requested"] == sha ->
+        conflict_status(run, conflict, "review_requested")
+
+      conflict["requested"] != nil ->
+        conflict_status(run, conflict, nil)
+
+      Workspace.matches_pr?(repo, path, run.branch, sha) and
+          Workspace.includes_merge?(path, sha, conflict["attempt"], conflict["base_sha"]) ->
+        with :ok <- GitHub.request_review(repo, number, pr) do
+          conflict_status(run, conflict, "review_requested", %{"requested" => sha})
+        end
+
+      true ->
+        conflict_status(run, conflict, "workspace")
+    end
+  end
+
+  defp conflict_status(run, previous, status, fields \\ %{}),
+    do: review_status(run, previous, status, fields, &Runs.record_conflict/2)
+
+  defp review_status(run, previous, status, fields, record) do
+    updated = previous |> Map.merge(fields) |> Map.put("status", status)
+
+    if updated == previous or (previous == %{} and is_nil(status)) do
       {:ok, run}
+    else
+      with :ok <- record.(run.id, updated), do: {:ok, run}
     end
   end
 
@@ -416,11 +550,16 @@ defmodule Conductor.Coordinator do
   defp resume_review(run, text) do
     with {:ok, pr} <- GitHub.pull_request(run.project.repo, run.pr_url),
          :ok <- review_pr_open(run, pr),
-         :ok <- review_resumable(run),
-         {:ok, _} <-
+         :ok <- review_resumable(run) do
+      start_review_turn(run, fn -> Runner.resume(run.id, text) end)
+    end
+  end
+
+  defp start_review_turn(run, resume) do
+    with {:ok, _} <-
            GitHub.transition(run.project, GitHub.number(run.issue_key), run.project.active_status),
          {:ok, running} <- Runs.resume_review(run) do
-      case Runner.resume(run.id, text) do
+      case resume.() do
         {:ok, id} ->
           {:ok, id}
 

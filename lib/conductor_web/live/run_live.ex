@@ -15,6 +15,7 @@ defmodule ConductorWeb.RunLive do
      |> assign(
        page_title: run.id,
        run: run,
+       conflict: Runs.conflict(id),
        conversations: conversations,
        retryable?: Runs.retryable?(run),
        continuable?: Runs.continuable?(run)
@@ -37,7 +38,7 @@ defmodule ConductorWeb.RunLive do
       <div id="run" class="flex h-[calc(100dvh-2.5rem)] flex-col">
         <div class="shrink-0 border-b border-base-300 bg-base-100">
           <div class="mx-auto max-w-5xl px-4 sm:px-6">
-            <.run_header run={@run} retryable?={@retryable?} />
+            <.run_header run={@run} retryable?={@retryable?} conflict={@conflict} />
             <div :if={@conversations != []} class="flex items-center">
               <div
                 id="conversation-scroll"
@@ -319,6 +320,7 @@ defmodule ConductorWeb.RunLive do
   attr :run, Run, required: true
 
   attr :retryable?, :boolean, required: true
+  attr :conflict, :map, required: true
 
   # The strip under the app header: where the run is, what it is and how it stands, and what can be done with it.
   defp run_header(assigns) do
@@ -371,6 +373,42 @@ defmodule ConductorWeb.RunLive do
         <span id="run-started" class="inline-flex items-center gap-1 tabular-nums">
           <.icon name="hero-clock-micro" class="size-3.5" />{started(@run)}
         </span>
+        <span
+          :if={@conflict["status"] && @run.status in [:completed, :running]}
+          id="run-conflict"
+          role="status"
+          class={[
+            "inline-flex min-w-0 items-center gap-1 [overflow-wrap:anywhere]",
+            @conflict["status"] not in ["resolving", "review_requested"] && "text-chip-warning-fg"
+          ]}
+        >
+          <.icon name="hero-arrows-right-left-micro" class="size-3.5 shrink-0" />
+          {conflict_text(@conflict)}
+        </span>
+        <%= if @run.status == :completed && @conflict["status"] == "manual" do %>
+          <% dialog = "confirm-repair-#{@conflict["head"]}" %>
+          <button
+            type="button"
+            id="resolve-conflict"
+            aria-haspopup="dialog"
+            aria-controls={dialog}
+            phx-click={show_modal(dialog)}
+            class="btn btn-xs h-6 gap-1 border-line-strong bg-base-100 px-2 font-medium hover:bg-base-200"
+          >
+            Resolve conflict
+          </button>
+          <.confirm_modal
+            id={dialog}
+            title={"Resolve conflicts on PR ##{@conflict["pr"]}?"}
+            confirm="Resolve once"
+            destructive={false}
+            on_confirm={JS.push("resolve_once", value: %{head: @conflict["head"]})}
+          >
+            The agent will merge <code>{@conflict["base"]}</code> into <code>{@run.branch}</code>,
+            run checks and push the fix. Conductor will request a fresh Codex review before merging.
+            You can enable automatic repairs for this project in Config.
+          </.confirm_modal>
+        <% end %>
       </div>
       <div class="col-start-2 row-start-1 flex items-center gap-1.5 sm:row-span-3">
         <a
@@ -425,6 +463,25 @@ defmodule ConductorWeb.RunLive do
     </section>
     """
   end
+
+  defp conflict_text(%{"status" => "review_requested"}), do: "Fresh Codex review requested"
+
+  defp conflict_text(%{"status" => "manual", "base" => base}),
+    do: "Conflict with #{base} · automatic repair off"
+
+  defp conflict_text(%{"status" => "resolving", "base" => base}),
+    do: "Resolving conflicts with #{base}"
+
+  defp conflict_text(%{"status" => "queued", "base" => base}),
+    do: "Conflict with #{base} · waiting for a free slot"
+
+  defp conflict_text(%{"status" => "workspace", "base" => base}),
+    do: "Conflict with #{base} · check the workspace"
+
+  defp conflict_text(%{"status" => "unresolved", "base" => base}),
+    do: "Conflict with #{base} still needs attention"
+
+  defp conflict_text(%{"base" => base}), do: "Merge conflict with #{base}"
 
   attr :error, :string, required: true
 
@@ -879,6 +936,20 @@ defmodule ConductorWeb.RunLive do
     end
   end
 
+  def handle_event("resolve_once", %{"head" => head}, socket) do
+    case Coordinator.resolve_once(socket.assigns.run.id, head) do
+      {:ok, _} ->
+        {:noreply, socket}
+
+      {:error, :stale_conflict} ->
+        {:noreply,
+         put_flash(socket, :error, "The run or reviewed commit has changed. Check the PR.")}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, "Could not start repair. #{Reason.text(reason)}")}
+    end
+  end
+
   def handle_event("abort", _params, socket) do
     case Coordinator.abort(socket.assigns.run.id) do
       {:ok, _} ->
@@ -981,6 +1052,9 @@ defmodule ConductorWeb.RunLive do
   end
 
   def handle_info({:question, _question}, socket), do: {:noreply, assign_questions(socket)}
+
+  def handle_info({:conflict_updated, conflict}, socket),
+    do: {:noreply, assign(socket, conflict: conflict)}
 
   def handle_info({:question_withdrawn, _question}, socket),
     do: {:noreply, assign_questions(socket)}

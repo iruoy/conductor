@@ -8,9 +8,40 @@ defmodule Conductor.GitHub.AutoMerge do
   @summary "<!-- codex-pull-request-review-summary -->"
   @state ~r/\A\s*<!-- codex-review-state:v1 (\{[^\r\n]*\}) -->/
 
-  def ready?(pr, branch, base) do
-    eligible?(pr, branch, base) and pr["mergeStateStatus"] == "CLEAN" and
-      verdict(pr["comments"]["nodes"]) == {:clean, pr["headRefOid"]}
+  def ready?(pr, branch, base), do: action(pr, branch, base) == :merge
+
+  # A conflicting PR must pass the same review and ownership checks as a clean one.
+  # Never send the agent back to a branch on the strength of a conflict alone.
+  def action(pr, branch, base, conflict \\ %{}) do
+    if eligible?(pr, branch, base) do
+      case verdict(pr["comments"]["nodes"]) do
+        {:clean, reviewed} -> clean_action(pr, reviewed, conflict)
+        _ -> :wait
+      end
+    else
+      :wait
+    end
+  end
+
+  defp clean_action(pr, reviewed, conflict) do
+    sha = pr["headRefOid"]
+    # On a conflicted PR, baseRefOid can still refer to the commit at PR creation.
+    base_sha = get_in(pr, ["baseRef", "target", "oid"])
+
+    cond do
+      sha == reviewed and pr["mergeStateStatus"] == "CLEAN" ->
+        :merge
+
+      sha == reviewed and pr["mergeStateStatus"] == "DIRTY" and
+        sha?(base_sha) and conflict["attempt"] != sha ->
+        {:resolve, base_sha}
+
+      reviewed == conflict["attempt"] and reviewed != sha ->
+        :review_resolution
+
+      true ->
+        :wait
+    end
   end
 
   defp eligible?(

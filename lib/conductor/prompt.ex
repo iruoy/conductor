@@ -51,6 +51,22 @@ defmodule Conductor.Prompt do
     |> String.replace(~r/\n{3,}/, "\n\n")
   end
 
+  @doc "A follow-up for a reviewed PR that now conflicts with its target branch."
+  def resolve_conflict(run, number, conflict) do
+    test = blank_or(run.project.repo.test_command, "the repository's test suite")
+    base = conflict["base"]
+
+    """
+    Resolve the merge conflict on PR ##{number} with `#{base}` in this workspace.
+
+    - Fetch `origin`. Verify that the clean checkout and remote `#{run.branch}` are still at `#{conflict["attempt"]}` and `origin/#{base}` contains `#{conflict["base_sha"]}`. If either check fails or there is work in progress, stop and ask with the question tool.
+    - Merge `origin/#{base}` into `#{run.branch}`. Preserve the intent of both branches, regenerate generated files with their own tools, and avoid unrelated changes. Ask if a resolution needs a human decision.
+    - Run #{test} and check the merge for leftover conflict markers. Fix failures before pushing.
+    - Commit the resolution and push only to `origin #{run.branch}` without force. Leave the existing PR open. Conductor will request a fresh Codex review.
+    - Summarize the fix and checks. End with DONE on success or FAILED with the reason if you cannot finish.
+    """
+  end
+
   @doc """
   A subtask's complexity from its Size in the project: XS and S are low, M is medium, anything else (L, XL, or no
   size at all) is high.

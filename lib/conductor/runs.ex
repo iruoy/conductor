@@ -355,6 +355,34 @@ defmodule Conductor.Runs do
     :ok
   end
 
+  @doc "The last merge conflict and its follow-up, retained across polls and restarts."
+  def conflict(run_id), do: review_event(run_id, "conflict")
+
+  defp review_event(run_id, key) do
+    Event
+    |> Ash.Query.filter(run_id == ^run_id and conversation == "conductor" and entry == ^key)
+    |> Ash.Query.select(:payload)
+    |> Ash.read_one!()
+    |> case do
+      nil -> %{}
+      event -> event.payload
+    end
+  end
+
+  # Unlike streaming output, the record that prevents duplicate runs must be saved
+  # successfully before starting the agent.
+  def record_conflict(run_id, payload),
+    do: record_review_event(run_id, "conflict", :conflict_updated, payload)
+
+  defp record_review_event(run_id, key, tag, payload) do
+    attrs = row(run_id, "conductor", "conductor", key, nil, "conductor." <> key, payload)
+
+    with {:ok, _} <- Ash.create(Event, attrs) do
+      Phoenix.PubSub.broadcast(@pubsub, "run:" <> run_id, {tag, payload})
+      :ok
+    end
+  end
+
   @doc """
   Stores what changed in one conversation of a run and broadcasts it on `run:<id>` as
   `{:agent_event, %{conversation: session, role: role, event: event}}`. `event` is

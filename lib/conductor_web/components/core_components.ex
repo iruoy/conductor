@@ -324,6 +324,7 @@ defmodule ConductorWeb.CoreComponents do
   attr :id, :string, required: true
   attr :title, :string, required: true
   attr :confirm, :string, required: true, doc: "the label of the button that goes ahead"
+  attr :destructive, :boolean, default: true
   attr :on_confirm, JS, required: true
   slot :inner_block, doc: "what going ahead means"
 
@@ -338,7 +339,7 @@ defmodule ConductorWeb.CoreComponents do
           <button class="btn btn-sm h-7 min-h-7">Cancel</button>
           <button
             id={"#{@id}-confirm"}
-            class="btn btn-sm btn-error h-7 min-h-7"
+            class={["btn btn-sm h-7 min-h-7", if(@destructive, do: "btn-error", else: "btn-primary")]}
             phx-click={@on_confirm}
           >
             {@confirm}

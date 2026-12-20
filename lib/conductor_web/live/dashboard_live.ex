@@ -556,6 +556,8 @@ defmodule ConductorWeb.DashboardLive do
   # A question the agent will not get an answer to (it asks again); the log keeps what was asked.
   def handle_info({:question_withdrawn, _question}, socket), do: {:noreply, socket}
 
+  def handle_info({:conflict_updated, _conflict}, socket), do: {:noreply, socket}
+
   # What the agent said and which tools it called, from its messages as they come. An assistant message is
   # re-sent as its tool calls progress, so each message is logged once, when it is finished. A snapshot is a
   # conversation's history, sent again when the runner restarts: it is not news.

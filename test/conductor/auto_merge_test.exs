@@ -50,6 +50,12 @@ defmodule Conductor.AutoMergeTest do
 
   defp ready?(review), do: AutoMerge.ready?(review, "feature/1", "main")
 
+  defp at_head(pr, sha) do
+    pr
+    |> Map.put("headRefOid", sha)
+    |> put_in(["commits", "nodes", Access.at(0), "commit", "oid"], sha)
+  end
+
   test "accepts a clean current review with passing checks and resolved conversations" do
     pr =
       review([summary(@clean, @clean)])
@@ -128,6 +134,271 @@ defmodule Conductor.AutoMergeTest do
                  %{"state" => state}
                )
              )
+    end
+  end
+
+  test "a conflict alone cannot restart a run" do
+    dirty =
+      Map.merge(review(), %{
+        "mergeStateStatus" => "DIRTY",
+        "baseRefOid" => String.duplicate("a", 40),
+        "baseRef" => %{"target" => %{"oid" => String.duplicate("b", 40)}}
+      })
+
+    assert AutoMerge.action(dirty, "feature/1", "main") == {:resolve, String.duplicate("b", 40)}
+    refute ready?(dirty)
+
+    for change <- [
+          %{"headRefName" => "feature/2"},
+          %{"baseRefName" => "production"},
+          %{"baseRef" => nil},
+          %{"isCrossRepository" => true},
+          %{"isDraft" => true},
+          %{"state" => "CLOSED"},
+          %{"reviewRequests" => %{"totalCount" => 1}},
+          %{"reviewDecision" => "CHANGES_REQUESTED"},
+          %{"reviewThreads" => %{@empty | "nodes" => [%{"isResolved" => false}]}},
+          %{"comments" => %{"nodes" => []}},
+          %{"comments" => %{"nodes" => [summary(%{@clean | "has_any_findings" => true})]}},
+          %{
+            "comments" => %{
+              "nodes" => [summary(%{@clean | "commit_sha" => String.duplicate("c", 40)})]
+            }
+          }
+        ] do
+      assert AutoMerge.action(Map.merge(dirty, change), "feature/1", "main") == :wait
+    end
+  end
+
+  test "a repair review is only requested for the specific stale Codex verdict" do
+    next = String.duplicate("b", 40)
+    repaired = at_head(review(), next)
+    conflict = %{"attempt" => @sha}
+
+    assert AutoMerge.action(repaired, "feature/1", "main", conflict) == :review_resolution
+    assert AutoMerge.action(repaired, "feature/1", "main", %{"attempt" => next}) == :wait
+
+    pending = summary(%{@clean | "commit_sha" => next, "status" => "running"})
+
+    for pr <- [
+          %{repaired | "isDraft" => true},
+          %{repaired | "isCrossRepository" => true},
+          %{repaired | "reviewDecision" => "CHANGES_REQUESTED"},
+          put_in(repaired, ["comments", "nodes"], [pending])
+        ] do
+      assert AutoMerge.action(pr, "feature/1", "main", conflict) == :wait
+    end
+  end
+
+  describe "automatic review follow-ups" do
+    @describetag :tmp_dir
+
+    defp commit(path, contents) do
+      File.write!(Path.join(path, "README.md"), contents)
+      git!(path, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-am", contents])
+      git!(path, ["rev-parse", "HEAD"])
+    end
+
+    setup %{tmp_dir: dir} = context do
+      previous = Application.get_env(:conductor, :resolve_conflicts, false)
+      Application.put_env(:conductor, :resolve_conflicts, true)
+      on_exit(fn -> Application.put_env(:conductor, :resolve_conflicts, previous) end)
+      repo = repo_fixture(%{clone_url: git_remote(dir, staging: false)})
+
+      project =
+        project_fixture(%{
+          repo: repo,
+          enabled: true,
+          resolve_conflicts: context[:repairs] || false
+        })
+
+      settings_fixture()
+      stub_github()
+      start_workers(dir)
+      Runs.subscribe()
+      {:ok, _} = Coordinator.enqueue(project, "shop-1", snapshot("shop-1"))
+      assert_receive {:run_updated, %{status: :completed}}, 10_000
+      run = Runs.get_run!("shop-1-1")
+      path = run.workspace_path
+      sha = commit(path, "feature")
+      git!(path, ["push", "origin", run.branch])
+      seed = Path.join(dir, "seed")
+      base = commit(seed, "base")
+      git!(seed, ["push", repo.clone_url, "main"])
+      git!(path, ["fetch", "origin"])
+      clean = %{@clean | "commit_sha" => sha}
+
+      dirty =
+        review([summary(clean)])
+        |> at_head(sha)
+        |> Map.merge(%{
+          "mergeStateStatus" => "DIRTY",
+          "baseRef" => %{"target" => %{"oid" => base}}
+        })
+
+      stub_github(status: "Review", review: dirty)
+      %{run: run, path: path, dirty: dirty}
+    end
+
+    @tag repairs: true
+    test "project opt-in starts the repair on poll with global repairs off", %{run: run} do
+      Application.put_env(:conductor, :resolve_conflicts, false)
+      assert :ok = Poller.poll()
+      assert_receive {:run_updated, %{status: :completed}}, 5_000
+      assert Runs.conflict(run.id)["status"] == "resolving"
+    end
+
+    test "one approval reuses the run once, requests one review of the pushed merge and waits for that SHA",
+         %{
+           run: run,
+           path: path,
+           dirty: dirty
+         } do
+      Application.put_env(:conductor, :resolve_conflicts, false)
+      settings_fixture(%{max_concurrent: 0})
+      assert :ok = Poller.poll()
+      assert Runs.conflict(run.id)["status"] == "manual"
+      assert {:error, :stale_conflict} = Coordinator.resolve_once(run.id, @sha)
+      assert {:ok, _} = Coordinator.resolve_once(run.id, dirty["headRefOid"])
+      assert Runs.conflict(run.id)["status"] == "queued"
+      assert {:error, :stale_conflict} = Coordinator.resolve_once(run.id, dirty["headRefOid"])
+      settings_fixture()
+      assert :ok = Poller.poll()
+      assert_receive {:run_updated, %{status: :completed}}, 5_000
+      assert_received {:github_status, "item-1", "option:In Progress"}
+      assert Runs.get_run!(run.id).pr_url == run.pr_url
+      assert :ok = Poller.poll()
+      assert Runs.conflict(run.id)["status"] == "unresolved"
+
+      assert [%{"text" => prompt}] =
+               for(
+                 %{"id" => "msg_conflict" <> _} = message <-
+                   Conductor.FakeOpenCode.messages(Conductor.FakeOpenCode.head(run.id)),
+                 do: message
+               )
+
+      assert prompt =~ "mix test"
+      assert prompt =~ dirty["headRefOid"]
+      assert prompt =~ get_in(dirty, ["baseRef", "target", "oid"])
+      refute_received {:github_comment, _, _}
+      refute_received {:github_merge, _, _}
+
+      # Simulate the agent resolving the actual conflicting checkout.
+      assert {_, 1} =
+               System.cmd(
+                 "git",
+                 [
+                   "-c",
+                   "user.name=t",
+                   "-c",
+                   "user.email=t@t",
+                   "merge",
+                   "--no-commit",
+                   "origin/main"
+                 ],
+                 cd: path,
+                 stderr_to_stdout: true
+               )
+
+      sha = commit(path, "feature and base")
+      git!(path, ["push", "origin", run.branch])
+      resolved = at_head(%{dirty | "mergeStateStatus" => "CLEAN"}, sha)
+      stub_github(status: "Review", review: resolved)
+      assert :ok = Poller.poll()
+      assert_received {:github_comment, "1", "@codex review" <> request}
+      assert request =~ sha
+      assert :ok = Poller.poll()
+      refute_received {:github_comment, _, _}
+      refute_received {:github_merge, _, _}
+      assert Runs.conflict(run.id)["status"] == "review_requested"
+
+      reviewed =
+        put_in(resolved, ["comments", "nodes"], [summary(%{@clean | "commit_sha" => sha})])
+
+      stub_github(status: "Review", review: reviewed)
+      assert :ok = Poller.poll()
+      assert_received {:github_merge, "1", %{"sha" => ^sha}}
+      assert Runs.get_run!(run.id).status == :merged
+    end
+
+    test "manual holds, local changes and a different checkout prevent a repair", %{
+      run: run,
+      path: path,
+      dirty: dirty
+    } do
+      stub_github(status: "Backlog", review: dirty)
+      assert :ok = Poller.poll()
+      assert Runs.conflict(run.id) == %{}
+      stub_github(status: "Review", review: dirty)
+      File.write!(Path.join(path, "untracked"), "work in progress")
+      assert :ok = Poller.poll()
+      assert Runs.conflict(run.id)["status"] == "workspace"
+      File.rename!(Path.join(path, "untracked"), Path.join(Path.dirname(path), "saved"))
+      git!(path, ["switch", "--detach"])
+      assert :ok = Poller.poll()
+      assert Runs.conflict(run.id)["status"] == "workspace"
+      assert Runs.get_run!(run.id).status == :completed
+      refute_received {:github_comment, _, _}
+      refute_received {:github_merge, _, _}
+    end
+
+    test "a disabled repair shows the blocker until the conflict clears", %{
+      run: run,
+      dirty: dirty
+    } do
+      Application.put_env(:conductor, :resolve_conflicts, false)
+      assert :ok = Poller.poll()
+
+      assert %{"base" => "main", "status" => "manual", "head" => head, "pr" => 1} =
+               Runs.conflict(run.id)
+
+      assert head == dirty["headRefOid"]
+      assert Runs.get_run!(run.id).status == :completed
+      stub_github(status: "Review", review: %{dirty | "mergeStateStatus" => "BLOCKED"})
+      assert :ok = Poller.poll()
+      assert is_nil(Runs.conflict(run.id)["status"])
+      refute_received {:github_comment, _, _}
+      refute_received {:github_merge, _, _}
+    end
+
+    test "one approval cannot start a repair after the reviewed branch has moved", %{
+      run: run,
+      path: path,
+      dirty: dirty
+    } do
+      Application.put_env(:conductor, :resolve_conflicts, false)
+      assert :ok = Poller.poll()
+      sha = commit(path, "new feature")
+      git!(path, ["push", "origin", run.branch])
+
+      new_pr =
+        dirty
+        |> at_head(sha)
+        |> put_in(["comments", "nodes"], [summary(%{@clean | "commit_sha" => sha})])
+
+      stub_github(status: "Review", review: new_pr)
+      assert {:error, :stale_conflict} = Coordinator.resolve_once(run.id, dirty["headRefOid"])
+      assert :ok = Poller.poll()
+      assert %{"status" => "manual", "head" => ^sha} = Runs.conflict(run.id)
+      refute Runs.conflict(run.id)["attempt"]
+      refute_received {:github_comment, _, _}
+      refute_received {:github_merge, _, _}
+    end
+
+    test "a pushed commit missing the conflicting base does not get a review request", %{
+      run: run,
+      path: path,
+      dirty: dirty
+    } do
+      assert :ok = Poller.poll()
+      assert_receive {:run_updated, %{status: :completed}}, 5_000
+      sha = commit(path, "unrelated")
+      git!(path, ["push", "origin", run.branch])
+      stub_github(status: "Review", review: at_head(dirty, sha))
+      assert :ok = Poller.poll()
+      assert Runs.conflict(run.id)["status"] == "workspace"
+      refute_received {:github_comment, _, _}
+      refute_received {:github_merge, _, _}
     end
   end
 

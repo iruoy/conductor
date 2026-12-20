@@ -75,6 +75,29 @@ defmodule Conductor.Workspace do
     end
   end
 
+  @doc "Automatic follow-ups can only touch the original, clean checkout of the reviewed commit."
+  def matches_pr?(repo, path, branch, sha) do
+    is_binary(path) and File.dir?(Path.join(path, ".git")) and
+      current_branch(path) == branch and
+      git_output(path, ["remote", "get-url", "origin"]) == repo.clone_url and
+      git_output(path, ["remote", "get-url", "--push", "--all", "origin"]) == repo.clone_url and
+      git_output(path, ["rev-parse", "HEAD"]) == sha and
+      git_output(path, ["status", "--porcelain"]) == "" and
+      not Enum.any?(
+        ~w(MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply),
+        fn file ->
+          File.exists?(Path.join([path, ".git", file]))
+        end
+      )
+  end
+
+  @doc "The pushed fix must contain both the reviewed commit and the base that conflicted with it."
+  def includes_merge?(path, head, previous, base) do
+    Enum.all?([previous, base], fn commit ->
+      git(path, ["merge-base", "--is-ancestor", commit, head]) == :ok
+    end)
+  end
+
   defp checkout(path, branch, base) do
     if current_branch(path) == branch do
       :ok
@@ -197,11 +220,10 @@ defmodule Conductor.Workspace do
     end
   end
 
-  defp current_branch(path) do
-    case System.cmd("git", ["symbolic-ref", "--quiet", "--short", "HEAD"],
-           cd: path,
-           stderr_to_stdout: true
-         ) do
+  defp current_branch(path), do: git_output(path, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+
+  defp git_output(path, args) do
+    case System.cmd("git", args, cd: path, stderr_to_stdout: true) do
       {name, 0} -> String.trim(name)
       _ -> nil
     end

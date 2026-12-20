@@ -66,7 +66,11 @@ defmodule Conductor.OpenCode.Runner do
   Starts another turn of a settled run in its own sessions: with `text` as review feedback or instructions, or
   with `\"\"` to resume a run that failed where it stopped.
   """
-  def resume(run_id, text), do: call({:resume, run_id, text})
+  def resume(run_id, text), do: call({:resume, run_id, text, new_message_id()})
+
+  @doc "Resumes the same head for a conflict, with a stable prompt ID for this run and commit."
+  def resolve_conflict(run_id, sha, text),
+    do: call({:resume, run_id, text, "msg_conflict" <> hex(run_id) <> sha})
 
   def abort(run_id), do: call({:abort, run_id})
 
@@ -258,9 +262,8 @@ defmodule Conductor.OpenCode.Runner do
     end
   end
 
-  defp request({:resume, run_id, text}, state) do
+  defp request({:resume, run_id, text, id}, state) do
     text = String.trim(text || "")
-    id = new_message_id()
 
     with %{} = run <- state.runs[run_id] || {:error, :unknown_run},
          true <- run.status == :settled || {:error, :not_settled},

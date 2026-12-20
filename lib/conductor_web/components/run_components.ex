@@ -284,6 +284,7 @@ defmodule ConductorWeb.RunComponents do
     from =
       cond do
         state.role != "head" -> "head"
+        String.starts_with?(entry, "msg_conflict") -> "conductor"
         state.first == entry -> "issue"
         true -> "you"
       end
@@ -484,7 +485,7 @@ defmodule ConductorWeb.RunComponents do
 
   # ─── Messages ───────────────────────────────────────────────────────────
 
-  attr :from, :string, required: true, values: ~w(agent issue you head)
+  attr :from, :string, required: true, values: ~w(agent issue you head conductor)
   attr :text, :string, required: true
 
   @doc """
@@ -500,6 +501,7 @@ defmodule ConductorWeb.RunComponents do
             "agent" -> %{badge: "AG", label: "Agent", color: "bg-info text-info-content"}
             "issue" -> %{badge: "IS", label: "Issue", color: "bg-muted text-fg-neutral"}
             "head" -> %{badge: "HD", label: "Head agent", color: "bg-muted text-fg-neutral"}
+            "conductor" -> %{badge: "CO", label: "Conductor", color: "bg-muted text-fg-neutral"}
             _ -> %{badge: "YOU", label: "You", color: "bg-muted text-fg-neutral"}
           end
       )

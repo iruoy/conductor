@@ -19,6 +19,7 @@ defmodule ConductorWeb.ConfigLive do
      |> assign(sign_in_timer: nil)
      |> assign(repo_form: nil, github_repos: nil, github_repos_error: nil)
      |> assign(project_form: nil, github_projects: nil, github_projects_error: nil)
+     |> assign(global_repairs?: Application.get_env(:conductor, :resolve_conflicts, false))
      |> load_lists()
      |> load_models()
      |> load_integrations()}
@@ -410,6 +411,22 @@ defmodule ConductorWeb.ConfigLive do
               label="Project filter (optional, as in a project view)"
               placeholder="assignee:conductor-bot is:open"
             />
+            <div class="space-y-1">
+              <%= if @global_repairs? do %>
+                <p class="text-[13px]">Automatic conflict resolution is enabled for all projects.</p>
+              <% else %>
+                <.input
+                  field={@project_form[:resolve_conflicts]}
+                  type="checkbox"
+                  label="Resolve merge conflicts automatically"
+                  aria-describedby="project-repair-help"
+                />
+              <% end %>
+              <p id="project-repair-help" class="text-xs text-fg-secondary">
+                After a clean Codex review, the agent can resolve conflicts, run checks, push to the
+                same branch and request a fresh review. Applies to open and future pull requests.
+              </p>
+            </div>
             <div class="flex items-center justify-between gap-2">
               <.input field={@project_form[:enabled]} type="checkbox" label="Enabled" />
               <div class="flex gap-2">

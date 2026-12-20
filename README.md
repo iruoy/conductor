@@ -68,6 +68,7 @@ Environment:
 | `GITHUB_TOKEN` | Reading the project and its issues, moving issues between statuses, checking the pushed branch, opening and merging PRs, and the agent's `set_issue_status` tool. Needs read/write on projects, issues, pull requests and repository contents (classic token scopes `repo` and `project`) |
 | `DATABASE_URL` | PostgreSQL connection URL in production |
 | `CONDUCTOR_WORKSPACES` | Workspace root, default `~/conductor-workspaces` |
+| `CONDUCTOR_RESOLVE_CONFLICTS` | Set to `true` to allow automatic conflict repairs and fresh Codex review requests for enabled projects. Defaults to `false`. |
 | `CONDUCTOR_DATA` | Data directory, default `data`; opencode's config, database and sessions go to `<data>/opencode` |
 | `CONDUCTOR_OPENCODE_URL` | Where Conductor's opencode server listens, default `http://127.0.0.1:4096` |
 | `CONDUCTOR_OPENCODE_PASSWORD` | That server's password, generated at every start by default |
@@ -122,6 +123,29 @@ trigger one automatically.
 GitHub must report a clean merge state with no pending review requests, requested changes, unresolved
 threads or unsuccessful checks. Conductor requests a merge commit and supplies the reviewed SHA so
 GitHub can reject the merge if the branch changes. A rejected merge leaves the run in review.
+
+### Merge conflicts
+
+The run header shows when GitHub reports a conflict with the base branch. Once the other review
+checks pass, choose **Resolve conflict** to authorize one repair of the reviewed commit. If the
+branch changes before the agent starts, that approval won't carry over to the new commit.
+
+To automate this for open and future PRs, edit the project under **Config**, select
+**Resolve merge conflicts automatically** and save. This takes effect on the next poll.
+`CONDUCTOR_RESOLVE_CONFLICTS=true` enables repairs for all enabled projects regardless of the
+individual project setting.
+
+Conductor reuses the original workspace and conversation. It waits for a free slot and checks the
+branch, origin, reviewed commit and working tree before starting the agent. A manual hold or draft
+pauses repairs.
+
+The agent fetches the base, resolves the conflict, runs the configured checks and pushes to the
+existing feature branch. Conductor records each attempt so polling cannot keep restarting an
+unchanged commit. If the resolution needs a decision, answer the agent on the run page.
+
+When the new PR head matches the local checkout and includes both commits, Conductor posts
+`@codex review` once if the previous review is still the latest. Only a fresh clean review of the
+new head can allow a merge.
 
 ## Project and session data
 

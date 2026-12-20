@@ -83,6 +83,74 @@ defmodule ConductorWeb.RunLiveTest do
   end
 
   describe "transcript" do
+    test "confirming a repair rechecks the board and respects a new hold", %{
+      conn: conn,
+      project: project
+    } do
+      run =
+        run_fixture(project, "shop-50", %{
+          status: :completed,
+          branch: "feature/50",
+          pr_url: "https://github.com/acme/shop/pull/84"
+        })
+
+      head = String.duplicate("b", 40)
+
+      assert :ok =
+               Runs.record_conflict(run.id, %{
+                 "status" => "manual",
+                 "base" => "main",
+                 "pr" => 84,
+                 "head" => head
+               })
+
+      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
+      stub_github(status: "Backlog")
+      view |> element("#confirm-repair-#{head}-confirm") |> render_click()
+      assert has_element?(view, "#flash-error", "changed")
+      refute Runs.conflict(run.id)["approval"]
+      assert Runs.get_run!(run.id).status == :completed
+      refute_received {:github_status, _, _}
+      refute_received {:github_comment, _, _}
+    end
+
+    test "conflict status follows the poller and the repair is attributed to Conductor", %{
+      conn: conn,
+      project: project
+    } do
+      run = run_fixture(project, "shop-50", %{status: :completed, branch: "feature/50"})
+      update(run.id, "ses_head", "head", [user("u1", "Recovery", 1)])
+      {:ok, view, _} = live(conn, ~p"/runs/#{run.id}")
+      refute has_element?(view, "#run-conflict")
+      head = String.duplicate("a", 40)
+
+      assert :ok =
+               Runs.record_conflict(run.id, %{
+                 "status" => "manual",
+                 "base" => "main",
+                 "pr" => 84,
+                 "head" => head
+               })
+
+      assert has_element?(view, "#run-conflict", "automatic repair off")
+      assert has_element?(view, "#resolve-conflict[aria-controls=confirm-repair-#{head}]")
+      assert has_element?(view, "#confirm-repair-#{head}-confirm")
+      assert :ok = Runs.record_conflict(run.id, %{"status" => "queued", "base" => "main"})
+      assert has_element?(view, "#run-conflict", "waiting for a free slot")
+      refute has_element?(view, "#resolve-conflict")
+
+      {:ok, _} = Runs.resume_review(run)
+      assert :ok = Runs.record_conflict(run.id, %{"status" => "resolving", "base" => "main"})
+      update(run.id, "ses_head", "head", [user("msg_conflict123", "Resolve conflicts", 2)])
+      assert has_element?(view, "#run-conflict", "Resolving conflicts with main")
+      assert has_element?(view, "#transcript [data-from=conductor]", "Resolve conflicts")
+      {:ok, reloaded, _} = live(conn, ~p"/runs/#{run.id}")
+      assert has_element?(reloaded, "#run-conflict", "Resolving conflicts with main")
+      refute has_element?(reloaded, "#tab-conductor")
+      assert :ok = Runs.record_conflict(run.id, %{})
+      refute has_element?(reloaded, "#run-conflict")
+    end
+
     test "only the instructions generated for the initial issue start folded", %{
       conn: conn,
       project: project

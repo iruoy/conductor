@@ -106,13 +106,25 @@ defmodule ConductorWeb.ConfigLiveTest do
     assert Config.get_repo!(repo.id).name == "updated"
 
     view |> element("#edit-project-#{project.id}") |> render_click()
+    assert has_element?(view, "#project_resolve_conflicts:not(:checked)")
     view |> form("#project-form", project: %{project_number: "0"}) |> render_change()
     assert has_element?(view, "#project-form", "must be greater than 0")
     view |> form("#project-form", project: %{project_number: "0"}) |> render_submit()
     assert Config.get_project!(project.id).project_number == 1
-    view |> form("#project-form", project: %{project_number: "2"}) |> render_submit()
+
+    view
+    |> form("#project-form",
+      project: %{project_number: "2", resolve_conflicts: true}
+    )
+    |> render_submit()
+
     refute has_element?(view, "#project-form")
     assert Config.get_project!(project.id).project_number == 2
+    assert Config.get_project!(project.id).resolve_conflicts
+    view |> element("#edit-project-#{project.id}") |> render_click()
+    assert has_element?(view, "#project_resolve_conflicts[checked]")
+    view |> form("#project-form", project: %{resolve_conflicts: false}) |> render_submit()
+    refute Config.get_project!(project.id).resolve_conflicts
   end
 
   test "model settings keep choices on errors and support fallback and saved models", %{

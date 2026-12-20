@@ -239,6 +239,12 @@ defmodule Conductor.Fixtures do
           {status, response} = Keyword.get(opts, :merge_result, {200, %{"merged" => true}})
           conn |> Plug.Conn.put_status(status) |> Req.Test.json(response)
 
+        {"POST", ["repos", "acme", "shop", "issues", number, "comments"]} ->
+          {:ok, body, conn} = Plug.Conn.read_body(conn)
+          send(test, {:github_comment, number, JSON.decode!(body)["body"]})
+          {status, response} = Keyword.get(opts, :comment_result, {201, %{"id" => 1}})
+          conn |> Plug.Conn.put_status(status) |> Req.Test.json(response)
+
         {"GET", ["repos", "acme", "shop", "pulls"]} ->
           Req.Test.json(conn, [])
 

@@ -77,6 +77,12 @@ defmodule Conductor.Config.Project do
       allow_nil? false
       default true
     end
+
+    attribute :resolve_conflicts, :boolean do
+      public? true
+      allow_nil? false
+      default false
+    end
   end
 
   relationships do
